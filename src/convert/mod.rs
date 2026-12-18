@@ -8,8 +8,10 @@ use std::fmt;
 use std::sync::LazyLock;
 
 use anyhow::{Result, bail};
+use chrono::NaiveDate;
 use regex::Regex;
 
+use crate::law::find_date;
 use html::{Block, Content};
 
 pub const README: &str = "README.md";
@@ -25,8 +27,25 @@ pub struct Converted {
     pub notes: Remarks,
     /// Убранные баннеры «Внимание! Изменения ... вступают в силу с ...».
     pub notices: Remarks,
+    /// Когда акт принят парламентом: «Принят Жогорку Кенешем ... 22 сентября 2021 года».
+    pub adopted: Option<NaiveDate>,
     /// Места, которые стоит проверить глазами.
     pub warnings: Vec<String>,
+}
+
+/// `statya-071-1.md` -> «71¹», `prilozhenie-1.md` -> «приложение 1».
+pub fn file_label(name: &str) -> String {
+    let stem = name.trim_end_matches(".md");
+    if let Some(number) = stem.strip_prefix("prilozhenie-") {
+        return format!("приложение {number}");
+    }
+    let mut parts = stem.trim_start_matches("statya-").split('-');
+    let main = parts.next().and_then(|n| n.parse().ok());
+    let sub = parts.next().and_then(|n| n.parse().ok());
+    match main {
+        Some(main) => ArticleNumber { main, sub }.to_string(),
+        None => stem.to_string(),
+    }
 }
 
 /// Номер статьи: `71` или `71¹` (на сайте пишут и `71-1`).
@@ -393,8 +412,14 @@ fn render(act: Act) -> Converted {
     sections.retain(|s| !s.is_empty());
     files.insert(README.to_string(), sections.join("\n\n") + "\n");
 
+    let adopted = act
+        .signature
+        .iter()
+        .skip_while(|b| !b.text().starts_with("Принят"))
+        .find_map(|b| find_date(b.text()));
     Converted {
         files,
+        adopted,
         notes: act.notes,
         notices: act.notices,
         warnings,
@@ -465,6 +490,7 @@ mod tests {
         for (name, text) in &converted.files {
             insta::assert_snapshot!(name.trim_end_matches(".md"), text);
         }
+        assert_eq!(converted.adopted, NaiveDate::from_ymd_opt(2021, 9, 22));
         insta::assert_debug_snapshot!(
             "remarks",
             (&converted.notes, &converted.notices, &converted.warnings)
@@ -492,6 +518,13 @@ mod tests {
         let converted = convert(source).unwrap();
         assert!(converted.files[README].contains("##### Глава 2. В"));
         assert_eq!(converted.warnings, ["после главы 2 идёт глава 4"]);
+    }
+
+    #[test]
+    fn labels_files() {
+        assert_eq!(file_label("statya-005.md"), "5");
+        assert_eq!(file_label("statya-071-1.md"), "71¹");
+        assert_eq!(file_label("prilozhenie-1.md"), "приложение 1");
     }
 
     #[test]

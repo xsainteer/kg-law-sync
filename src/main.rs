@@ -2,6 +2,9 @@
 
 mod api;
 mod convert;
+mod git;
+mod history;
+mod law;
 mod store;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,11 +12,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use chrono::{TimeDelta, Utc};
 use clap::{Parser, Subcommand};
 
-use crate::api::CbdClient;
+use crate::api::{CbdClient, Document};
 use crate::convert::{Converted, README, convert};
-use crate::store::{SavedText, Store};
+use crate::history::{ActHistory, EditionData, RelatedAct};
+use crate::store::{SavedText, Store, StoredAct};
 
 #[derive(Parser)]
 #[command(version, about = "Законы Кыргызстана: cbd.minjust.gov.kg -> Markdown")]
@@ -46,6 +51,11 @@ enum Command {
         /// Код акта на сайте, например 3-45
         code: String,
     },
+    /// Собрать git-репозиторий законов из скачанных актов (история строится заново)
+    Build {
+        /// Коды актов; без них — все скачанные
+        codes: Vec<String>,
+    },
 }
 
 #[tokio::main]
@@ -62,6 +72,7 @@ async fn main() -> Result<()> {
         Command::Convert { code } => {
             convert_act(&store, &code, &cli.data.join("markdown").join(&code)).await
         }
+        Command::Build { codes } => build(&store, &codes, &cli.data.join("laws")).await,
     }
 }
 
@@ -110,14 +121,9 @@ async fn fetch(
 }
 
 async fn convert_act(store: &Store, code: &str, out: &Path) -> Result<()> {
-    let Some(name) = store.act_name(code).await? else {
-        bail!("акта {code} нет в базе, сначала: kg-law-sync fetch {code}");
-    };
+    let act = find_act(store.acts().await?, code)?;
     let editions = store.editions_with_text(code, "ru").await?;
-    if editions.is_empty() {
-        bail!("у акта {code} нет скачанных русских текстов, сначала: kg-law-sync fetch {code}");
-    }
-    println!("{name}");
+    println!("{}", act.name);
 
     let mut previous: Option<Converted> = None;
     for e in &editions {
@@ -138,6 +144,94 @@ async fn convert_act(store: &Store, code: &str, out: &Path) -> Result<()> {
     }
     println!("Готово: {}", out.display());
     Ok(())
+}
+
+fn find_act(acts: Vec<StoredAct>, code: &str) -> Result<StoredAct> {
+    acts.into_iter()
+        .find(|a| a.code == code)
+        .with_context(|| format!("нет русских текстов {code}, сначала: kg-law-sync fetch {code}"))
+}
+
+async fn build(store: &Store, codes: &[String], out: &Path) -> Result<()> {
+    let mut acts = store.acts().await?;
+    if !codes.is_empty() {
+        for code in codes {
+            if !acts.iter().any(|a| a.code == *code) {
+                bail!("нет русских текстов {code}, сначала: kg-law-sync fetch {code}");
+            }
+        }
+        acts.retain(|a| codes.contains(&a.code));
+    }
+    if acts.is_empty() {
+        bail!("в базе нет ни одного акта, сначала: kg-law-sync fetch <код>");
+    }
+
+    let mut histories = Vec::new();
+    for act in acts {
+        histories.push(load_history(store, act).await?);
+    }
+    // «Сегодня» — по Бишкеку: от него зависит, какие законы уже вступили в силу.
+    let today = (Utc::now() + TimeDelta::hours(6)).date_naive();
+    let history = history::build(&histories, today)?;
+    for warning in &history.warnings {
+        println!("! {warning}");
+    }
+    let head = git::write(out, &history.commits)?;
+    println!(
+        "Коммитов: {}, main: {head}. Репозиторий: {}",
+        history.commits.len(),
+        out.display()
+    );
+    Ok(())
+}
+
+async fn load_history(store: &Store, act: StoredAct) -> Result<ActHistory> {
+    let code = act.code;
+    let mut editions = Vec::new();
+    for e in store.editions_with_text(&code, "ru").await? {
+        let text =
+            convert(&e.html).with_context(|| format!("{code}, редакция {} ({})", e.id, e.name))?;
+        for warning in &text.warnings {
+            println!("! {code}, редакция {}: {warning}", e.name);
+        }
+        editions.push(EditionData {
+            id: e.id,
+            name: e.name,
+            date: e.date,
+            text,
+        });
+    }
+    let document: Document = serde_json::from_str(&act.raw_json)
+        .with_context(|| format!("не разобрал карточку {code}"))?;
+    // Пропуск редакции приписал бы её изменения следующему закону.
+    if editions.len() != document.editions.len() {
+        bail!(
+            "{code}: скачано редакций {} из {}, сначала: kg-law-sync fetch {code}",
+            editions.len(),
+            document.editions.len()
+        );
+    }
+    let references = document.document_references.into_iter();
+    Ok(ActHistory {
+        number: act
+            .number
+            .as_deref()
+            .and_then(|n| n.trim().parse().ok())
+            .with_context(|| format!("{code}: непонятный номер акта {:?}", act.number))?,
+        authority: act
+            .authority
+            .with_context(|| format!("{code}: не указан принявший орган"))?,
+        name: act.name,
+        editions,
+        references: references
+            .map(|r| RelatedAct {
+                document_code: r.document_code,
+                name: r.name_ru.unwrap_or_default(),
+                in_force: r.status.and_then(|s| s.name_rus).as_deref() != Some("Не вступил в силу"),
+            })
+            .collect(),
+        code,
+    })
 }
 
 /// Что изменилось по сравнению с прошлой редакцией. Файл, который изменился без новой пометки

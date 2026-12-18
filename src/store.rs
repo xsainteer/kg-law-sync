@@ -23,10 +23,20 @@ pub enum SavedText {
 }
 
 #[derive(Debug, sqlx::FromRow)]
+pub struct StoredAct {
+    pub code: String,
+    pub name: String,
+    pub number: Option<String>,
+    pub authority: Option<String>,
+    pub raw_json: String,
+}
+
+#[derive(Debug, sqlx::FromRow)]
 pub struct StoredEdition {
     pub id: i64,
     pub edition_code: i64,
     pub name: String,
+    pub date: NaiveDate,
     pub html: String,
 }
 
@@ -132,20 +142,25 @@ impl Store {
         Ok(saved)
     }
 
-    /// Название акта; `None`, если акта в базе нет.
-    pub async fn act_name(&self, code: &str) -> Result<Option<String>> {
-        Ok(
-            sqlx::query_scalar("SELECT coalesce(name_ru, code) FROM acts WHERE code = ?")
-                .bind(code)
-                .fetch_optional(&self.pool)
-                .await?,
+    /// Акты, у которых есть хотя бы один русский текст.
+    pub async fn acts(&self) -> Result<Vec<StoredAct>> {
+        Ok(sqlx::query_as(
+            "SELECT code, coalesce(name_ru, code) AS name, number, authority, raw_json
+             FROM acts
+             WHERE EXISTS (
+                SELECT 1 FROM editions e
+                JOIN edition_texts t ON t.edition_id = e.id AND t.lang = 'ru'
+                WHERE e.act_code = acts.code)
+             ORDER BY code",
         )
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// Редакции акта с последней версией текста, от старой к новой.
     pub async fn editions_with_text(&self, code: &str, lang: &str) -> Result<Vec<StoredEdition>> {
         Ok(sqlx::query_as(
-            "SELECT e.id, e.edition_code, e.name, t.html
+            "SELECT e.id, e.edition_code, e.name, e.date, t.html
              FROM editions e
              JOIN edition_texts t ON t.id = (
                 SELECT max(id) FROM edition_texts WHERE edition_id = e.id AND lang = ?)
@@ -216,10 +231,7 @@ mod tests {
         store.save_act("3-45", &doc, RAW).await.unwrap();
         // Повторная загрузка карточки не должна падать или плодить строки.
         store.save_act("3-45", &doc, RAW).await.unwrap();
-        let name = store.act_name("3-45").await.unwrap().unwrap();
-        assert!(name.contains("Трудовой кодекс"));
-        assert_eq!(store.act_name("3-99").await.unwrap(), None);
-
+        assert!(store.acts().await.unwrap().is_empty());
         assert!(!store.has_text(25298, "ru").await.unwrap());
         let save = |html| store.save_text(25298, "ru", html);
         assert_eq!(save("a").await.unwrap(), SavedText::New);
@@ -231,6 +243,10 @@ mod tests {
         let editions = store.editions_with_text("3-45", "ru").await.unwrap();
         assert_eq!(editions.len(), 1);
         assert_eq!(editions[0].html, "a");
+        assert_eq!(editions[0].date.to_string(), "2025-01-23");
+        let acts = store.acts().await.unwrap();
+        assert_eq!(acts.len(), 1);
+        assert!(acts[0].name.contains("Трудовой кодекс"));
     }
 
     #[test]

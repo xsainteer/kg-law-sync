@@ -24,6 +24,17 @@ pub struct Document {
     pub status: Option<Reference>,
     #[serde(default)]
     pub editions: Vec<Edition>,
+    /// Связанные акты, в том числе изменяющие законы. Список на сайте неполный.
+    #[serde(default)]
+    pub document_references: Vec<DocumentReference>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentReference {
+    pub document_code: u64,
+    pub name_ru: Option<String>,
+    pub status: Option<Reference>,
 }
 
 /// Значение из справочника сайта (вид акта, орган, статус).
