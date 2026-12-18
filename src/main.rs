@@ -1,136 +1,198 @@
-//! kg-law-sync, этап 1: скачать все редакции одного акта с cbd.minjust.gov.kg в файлы.
-//!
-//! Запуск:
-//!   cargo run                   — Трудовой кодекс (3-45), русский текст
-//!   cargo run -- 3-45 kg        — тот же кодекс, кыргызский текст
-//!   cargo run -- 3-45 ru 5      — пауза 5 секунд между запросами
-//!
-//! Что получится на диске (папка data/ рядом с Cargo.toml):
-//!   data/3-45/ru/document.json        — карточка акта (сырой ответ GetDocument)
-//!   data/3-45/ru/010_25298.json       — сырой ответ GetEdition для редакции 10
-//!   data/3-45/ru/010_25298.html       — HTML текста этой редакции (UTF-8)
-//!   ...
+//! kg-law-sync: законы Кыргызстана из cbd.minjust.gov.kg. Устройство и планы — в PLAN.md.
 
-// Подключаем файл src/api.rs как модуль `api`.
 mod api;
+mod convert;
+mod store;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
 
-use crate::api::{CbdClient, Edition};
+use crate::api::CbdClient;
+use crate::convert::{Converted, README, convert};
+use crate::store::{SavedText, Store};
 
-/// `#[tokio::main]` превращает `async fn main` в обычный `main`, который запускает
-/// рантайм tokio и ждёт future до конца. В C# 7.1+ это просто `static async Task Main()`.
-///
-/// `-> Result<()>`: если main вернёт Err, программа напечатает ошибку и выйдет с кодом 1.
-/// `()` — «пустой тип», аналог `void`.
+#[derive(Parser)]
+#[command(version, about = "Законы Кыргызстана: cbd.minjust.gov.kg -> Markdown")]
+struct Cli {
+    /// Папка с базой и результатами
+    #[arg(long, default_value = "data", global = true)]
+    data: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Скачать в базу все редакции акта
+    Fetch {
+        /// Код акта на сайте, например 3-45
+        code: String,
+        /// Язык: ru или kg
+        #[arg(long, default_value = "ru", value_parser = ["ru", "kg"])]
+        lang: String,
+        /// Пауза перед каждым запросом, секунд
+        #[arg(long, default_value_t = 2)]
+        pause: u64,
+        /// Скачать заново и уже имеющиеся редакции, чтобы найти правки задним числом
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Превратить скачанные редакции акта (русский текст) в Markdown по статьям
+    Convert {
+        /// Код акта на сайте, например 3-45
+        code: String,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Аргументы командной строки. `collect()` собирает итератор в `Vec<String>`.
-    let args: Vec<String> = std::env::args().collect();
+    let cli = Cli::parse();
+    let store = Store::open(&cli.data.join("kg-law-sync.db")).await?;
+    match cli.command {
+        Command::Fetch {
+            code,
+            lang,
+            pause,
+            refresh,
+        } => fetch(&store, &code, &lang, Duration::from_secs(pause), refresh).await,
+        Command::Convert { code } => {
+            convert_act(&store, &code, &cli.data.join("markdown").join(&code)).await
+        }
+    }
+}
 
-    // `args.get(1)` возвращает `Option<&String>` — ссылку, если аргумент есть.
-    // `map(String::as_str)` превращает `&String` в `&str`, `unwrap_or` даёт значение по умолчанию.
-    let code: &str = args.get(1).map(String::as_str).unwrap_or("3-45");
-    let lang: &str = args.get(2).map(String::as_str).unwrap_or("ru");
-    // `parse::<u64>()` возвращает Result; `.ok()` превращает его в Option, ошибку выбрасываем.
-    let pause_secs: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(2);
+async fn fetch(
+    store: &Store,
+    code: &str,
+    lang: &str,
+    pause: Duration,
+    refresh: bool,
+) -> Result<()> {
+    let client = CbdClient::new(pause)?;
+    let (doc, raw) = client.get_document(code, lang).await?;
+    store.save_act(code, &doc, &raw).await?;
+    println!("{}", doc.name_rus.as_deref().unwrap_or(code));
 
-    // Клиент создаём один раз и дальше только одалживаем (`&client`).
-    let client = CbdClient::new(Duration::from_secs(pause_secs))?;
-
-    // Папка вида data/3-45/ru. `PathBuf` — владеющий путь (как `String` для строк),
-    // `Path` — его «заимствованная» версия (как `&str`).
-    let out_dir: PathBuf = Path::new("data").join(code).join(lang);
-    // Аналог `Directory.CreateDirectory`. Асинхронная версия из tokio, чтобы не блокировать поток.
-    tokio::fs::create_dir_all(&out_dir)
-        .await
-        .with_context(|| format!("не смог создать папку {}", out_dir.display()))?;
-
-    println!("Скачиваю карточку документа {code} ({lang})...");
-    let (doc, raw_doc) = client.get_document(code, lang).await?;
-    save(&out_dir.join("document.json"), &pretty_json(&raw_doc)).await?;
-
-    // `as_deref().unwrap_or("?")`: если названия нет, печатаем "?".
-    println!("Документ: {}", doc.name_rus.as_deref().unwrap_or("?"));
-    println!("Внутренний код: {}", doc.document_code);
-    println!("Принят: {}", doc.date_adopted.as_deref().unwrap_or("?"));
-    println!("Редакций: {}", doc.editions.len());
-
-    // Сортируем по editionCode, чтобы шли от старой к новой.
-    // `doc.editions` перемещаем (move) в новую переменную: `doc` нам больше не нужен целиком.
-    let mut editions: Vec<Edition> = doc.editions;
+    let mut editions = doc.editions;
     editions.sort_by_key(|e| e.edition_code);
-
-    let mut downloaded = 0;
-    let mut skipped = 0;
-
-    // `for e in &editions` — итерация по ссылкам (без копирования и без «поедания» вектора).
-    // Если написать `for e in editions`, вектор будет перемещён в цикл и после него недоступен.
+    let (mut new, mut changed, mut skipped) = (0, 0, 0);
     for e in &editions {
-        let base = format!("{:03}_{}", e.edition_code, e.id);
-        let html_path = out_dir.join(format!("{base}.html"));
-        let json_path = out_dir.join(format!("{base}.json"));
-
-        // Уже скачано в прошлый запуск — пропускаем. Так можно прервать (Ctrl+C) и продолжить.
-        if tokio::fs::try_exists(&html_path).await.unwrap_or(false) {
-            println!(
-                "  [{}] {} — уже есть, пропускаю",
-                e.edition_code, e.name_rus
-            );
+        if !refresh && store.has_text(e.id, lang).await? {
             skipped += 1;
             continue;
         }
-
-        println!(
-            "  [{}] {} (id {}) — качаю...",
-            e.edition_code, e.name_rus, e.id
-        );
-        let (text, raw) = client.get_edition(e.id, lang).await?;
-
-        // Сырой JSON сохраняем всегда, даже если текста нет: пригодится для разбора.
-        save(&json_path, &raw).await?;
-
-        // `if let Some(x) = ...` — «если значение есть, назови его x». Аналог `if (x is not null)`.
-        if let Some(html) = text.html() {
-            // В HTML написано charset=windows-1251, но строка уже в Unicode
-            // (JSON всегда UTF-8), и мы пишем файл в UTF-8. Чиним метатег,
-            // иначе браузер покажет «кракозябры».
-            let fixed = html.replacen("charset=windows-1251", "charset=utf-8", 1);
-            save(&html_path, &fixed).await?;
-            println!(
-                "      сохранено: {} ({} КБ)",
-                html_path.display(),
-                fixed.len() / 1024
-            );
-            downloaded += 1;
-        } else {
-            eprintln!("      в ответе нет текста, сохранил только JSON");
+        let title = format!("  [{}] {}", e.edition_code, e.name_rus);
+        let Some(html) = client.get_edition(e.id, lang).await?.into_html() else {
+            eprintln!("{title}: в ответе нет текста");
+            continue;
+        };
+        match store.save_text(e.id, lang, &html).await? {
+            SavedText::New => {
+                new += 1;
+                println!("{title}: скачано");
+            }
+            SavedText::Changed => {
+                changed += 1;
+                println!("{title}: текст на сайте изменился");
+            }
+            SavedText::Unchanged => skipped += 1,
         }
     }
-
     println!(
-        "Готово: скачано {downloaded}, пропущено {skipped}. Папка: {}",
-        out_dir.display()
+        "Редакций: {}. Новых {new}, изменившихся {changed}, без изменений {skipped}.",
+        editions.len()
     );
     Ok(())
 }
 
-/// Записать строку в файл. `&Path` и `&str` — берём взаймы, функция ничем не владеет.
-async fn save(path: &Path, contents: &str) -> Result<()> {
-    tokio::fs::write(path, contents)
-        .await
-        .with_context(|| format!("не смог записать {}", path.display()))
+async fn convert_act(store: &Store, code: &str, out: &Path) -> Result<()> {
+    let Some(name) = store.act_name(code).await? else {
+        bail!("акта {code} нет в базе, сначала: kg-law-sync fetch {code}");
+    };
+    let editions = store.editions_with_text(code, "ru").await?;
+    if editions.is_empty() {
+        bail!("у акта {code} нет скачанных русских текстов, сначала: kg-law-sync fetch {code}");
+    }
+    println!("{name}");
+
+    let mut previous: Option<Converted> = None;
+    for e in &editions {
+        let converted =
+            convert(&e.html).with_context(|| format!("редакция {} ({})", e.id, e.name))?;
+        let dir = out.join(format!("{:03}_{}", e.edition_code, e.id));
+        write_files(&dir, &converted.files).await?;
+
+        println!("[{}] {}", e.edition_code, e.name);
+        match &previous {
+            None => println!("  файлов: {}", converted.files.len()),
+            Some(previous) => print_changes(previous, &converted),
+        }
+        for warning in &converted.warnings {
+            println!("  ! {warning}");
+        }
+        previous = Some(converted);
+    }
+    println!("Готово: {}", out.display());
+    Ok(())
 }
 
-/// Переформатировать JSON с отступами, чтобы его было удобно читать глазами и в git diff.
-/// Если вдруг не JSON — вернуть как есть.
-fn pretty_json(raw: &str) -> String {
-    // `serde_json::Value` — «любой JSON», аналог `JsonNode`/`JsonElement`.
-    match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| raw.to_string()),
-        Err(_) => raw.to_string(),
+/// Что изменилось по сравнению с прошлой редакцией. Файл, который изменился без новой пометки
+/// «(В редакции ...)», — либо правка Минюста, либо шум конвертера; такие показываем отдельно.
+fn print_changes(old: &Converted, new: &Converted) {
+    let mut changed = Vec::new();
+    let mut unmarked = Vec::new();
+    for (name, text) in &new.files {
+        if name == README || old.files.get(name) == Some(text) {
+            continue;
+        }
+        if old.files.contains_key(name) && old.notes.get(name) == new.notes.get(name) {
+            unmarked.push(name.as_str());
+        } else {
+            changed.push(name.as_str());
+        }
     }
+    let removed: Vec<&str> = old
+        .files
+        .keys()
+        .filter(|name| !new.files.contains_key(*name))
+        .map(String::as_str)
+        .collect();
+    for (label, names) in [
+        ("изменены", changed),
+        ("изменены без пометки", unmarked),
+        ("удалены", removed),
+    ] {
+        if !names.is_empty() {
+            println!("  {label} ({}): {}", names.len(), names.join(", "));
+        }
+    }
+    // Один и тот же баннер повторяется у каждой затронутой статьи.
+    let old_notices: BTreeSet<&String> = old.notices.values().flatten().collect();
+    let new_notices: BTreeSet<&String> = new.notices.values().flatten().collect();
+    for notice in new_notices.difference(&old_notices) {
+        println!("  {notice}");
+    }
+}
+
+/// Записывает редакцию целиком: старая папка удаляется, чтобы не оставались лишние файлы.
+async fn write_files(dir: &Path, files: &BTreeMap<String, String>) -> Result<()> {
+    if tokio::fs::try_exists(dir).await? {
+        tokio::fs::remove_dir_all(dir)
+            .await
+            .with_context(|| format!("не очистил {}", dir.display()))?;
+    }
+    tokio::fs::create_dir_all(dir)
+        .await
+        .with_context(|| format!("не создал {}", dir.display()))?;
+    for (name, text) in files {
+        let path = dir.join(name);
+        tokio::fs::write(&path, text)
+            .await
+            .with_context(|| format!("не записал {}", path.display()))?;
+    }
+    Ok(())
 }

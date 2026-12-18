@@ -1,0 +1,251 @@
+//! SQLite-хранилище сырых данных: акты, редакции, тексты редакций.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use chrono::{NaiveDate, Utc};
+use sha2::{Digest, Sha256};
+use sqlx::SqlitePool;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
+
+use crate::api::{Document, Edition};
+
+pub struct Store {
+    pool: SqlitePool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SavedText {
+    New,
+    Unchanged,
+    /// Текст уже скачанной редакции на сайте изменился.
+    Changed,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct StoredEdition {
+    pub id: i64,
+    pub edition_code: i64,
+    pub name: String,
+    pub html: String,
+}
+
+impl Store {
+    pub async fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            tokio::fs::create_dir_all(dir)
+                .await
+                .with_context(|| format!("не создал папку {}", dir.display()))?;
+        }
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal);
+        let pool = SqlitePool::connect_with(options)
+            .await
+            .with_context(|| format!("не открыл базу {}", path.display()))?;
+        Self::migrated(pool).await
+    }
+
+    async fn migrated(pool: SqlitePool) -> Result<Self> {
+        sqlx::migrate!()
+            .run(&pool)
+            .await
+            .context("не применил миграции")?;
+        Ok(Self { pool })
+    }
+
+    /// Сохраняет карточку акта и список его редакций одной транзакцией.
+    pub async fn save_act(&self, code: &str, doc: &Document, raw: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO acts (code, document_code, kind, number, name_ru, name_ky, authority,
+                               date_adopted, status, raw_json, fetched_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (code) DO UPDATE SET
+                document_code = excluded.document_code, kind = excluded.kind,
+                number = excluded.number, name_ru = excluded.name_ru,
+                name_ky = excluded.name_ky, authority = excluded.authority,
+                date_adopted = excluded.date_adopted, status = excluded.status,
+                raw_json = excluded.raw_json, fetched_at = excluded.fetched_at",
+        )
+        .bind(code)
+        .bind(i64::try_from(doc.document_code)?)
+        .bind(doc.kind.as_ref().and_then(|r| r.name_rus.as_deref()))
+        .bind(doc.number.as_deref())
+        .bind(doc.name_rus.as_deref())
+        .bind(doc.name_kyr.as_deref())
+        .bind(doc.authority.as_ref().and_then(|r| r.name_rus.as_deref()))
+        // "2025-01-23T00:00:00" -> "2025-01-23"
+        .bind(doc.date_adopted.as_deref().and_then(|d| d.get(..10)))
+        .bind(doc.status.as_ref().and_then(|r| r.name_rus.as_deref()))
+        .bind(raw)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+
+        for e in &doc.editions {
+            let date = edition_date(e)?;
+            sqlx::query(
+                "INSERT INTO editions (id, act_code, edition_code, name, date)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT (id) DO UPDATE SET
+                    edition_code = excluded.edition_code, name = excluded.name,
+                    date = excluded.date",
+            )
+            .bind(i64::try_from(e.id)?)
+            .bind(code)
+            .bind(e.edition_code)
+            .bind(e.name_rus.trim())
+            .bind(date.to_string())
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("не сохранил редакцию {}", e.id))?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn has_text(&self, edition_id: u64, lang: &str) -> Result<bool> {
+        Ok(self.latest_hash(edition_id, lang).await?.is_some())
+    }
+
+    pub async fn save_text(&self, edition_id: u64, lang: &str, html: &str) -> Result<SavedText> {
+        let hash = sha256_hex(html);
+        let saved = match self.latest_hash(edition_id, lang).await? {
+            Some(old) if old == hash => return Ok(SavedText::Unchanged),
+            Some(_) => SavedText::Changed,
+            None => SavedText::New,
+        };
+        sqlx::query(
+            "INSERT INTO edition_texts (edition_id, lang, sha256, html, fetched_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(i64::try_from(edition_id)?)
+        .bind(lang)
+        .bind(hash)
+        .bind(html)
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(saved)
+    }
+
+    /// Название акта; `None`, если акта в базе нет.
+    pub async fn act_name(&self, code: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT coalesce(name_ru, code) FROM acts WHERE code = ?")
+                .bind(code)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Редакции акта с последней версией текста, от старой к новой.
+    pub async fn editions_with_text(&self, code: &str, lang: &str) -> Result<Vec<StoredEdition>> {
+        Ok(sqlx::query_as(
+            "SELECT e.id, e.edition_code, e.name, t.html
+             FROM editions e
+             JOIN edition_texts t ON t.id = (
+                SELECT max(id) FROM edition_texts WHERE edition_id = e.id AND lang = ?)
+             WHERE e.act_code = ?
+             ORDER BY e.edition_code",
+        )
+        .bind(lang)
+        .bind(code)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn latest_hash(&self, edition_id: u64, lang: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT sha256 FROM edition_texts WHERE edition_id = ? AND lang = ?
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(i64::try_from(edition_id)?)
+        .bind(lang)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+}
+
+/// Дата из названия редакции: "14.11.2025 № 257" -> 2025-11-14.
+fn edition_date(e: &Edition) -> Result<NaiveDate> {
+    let text = e.name_rus.split_whitespace().next().unwrap_or_default();
+    NaiveDate::parse_from_str(text, "%d.%m.%Y")
+        .with_context(|| format!("редакция {}: нет даты в названии {:?}", e.id, e.name_rus))
+}
+
+fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn now() -> String {
+    Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    use super::*;
+
+    const RAW: &str = include_str!("../tests/fixtures/get_document_3-45.json");
+
+    async fn in_memory() -> Store {
+        // Одно соединение: у каждого нового соединения :memory: своя пустая база.
+        let options = SqliteConnectOptions::new()
+            .in_memory(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        Store::migrated(pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn stores_act_and_detects_changed_text() {
+        let store = in_memory().await;
+        let doc: Document = serde_json::from_str(RAW).unwrap();
+        store.save_act("3-45", &doc, RAW).await.unwrap();
+        // Повторная загрузка карточки не должна падать или плодить строки.
+        store.save_act("3-45", &doc, RAW).await.unwrap();
+        let name = store.act_name("3-45").await.unwrap().unwrap();
+        assert!(name.contains("Трудовой кодекс"));
+        assert_eq!(store.act_name("3-99").await.unwrap(), None);
+
+        assert!(!store.has_text(25298, "ru").await.unwrap());
+        let save = |html| store.save_text(25298, "ru", html);
+        assert_eq!(save("a").await.unwrap(), SavedText::New);
+        assert_eq!(save("a").await.unwrap(), SavedText::Unchanged);
+        assert_eq!(save("b").await.unwrap(), SavedText::Changed);
+        // Возврат к прежнему тексту — тоже изменение.
+        assert_eq!(save("a").await.unwrap(), SavedText::Changed);
+
+        let editions = store.editions_with_text("3-45", "ru").await.unwrap();
+        assert_eq!(editions.len(), 1);
+        assert_eq!(editions[0].html, "a");
+    }
+
+    #[test]
+    fn parses_edition_dates() {
+        let edition = |name: &str| Edition {
+            id: 1,
+            edition_code: 10,
+            name_rus: name.into(),
+        };
+        for (name, want) in [
+            ("06.11.2026", "2026-11-06"),
+            ("14.11.2025 № 257", "2025-11-14"),
+        ] {
+            assert_eq!(edition_date(&edition(name)).unwrap().to_string(), want);
+        }
+        assert!(edition_date(&edition("без даты")).is_err());
+    }
+}
