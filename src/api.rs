@@ -37,6 +37,13 @@ pub struct DocumentReference {
     pub status: Option<Reference>,
 }
 
+impl DocumentReference {
+    pub fn in_force(&self) -> bool {
+        let status = self.status.as_ref().and_then(|s| s.name_rus.as_deref());
+        status != Some("Не вступил в силу")
+    }
+}
+
 /// Значение из справочника сайта (вид акта, орган, статус).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

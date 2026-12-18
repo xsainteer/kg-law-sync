@@ -12,13 +12,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use chrono::{TimeDelta, Utc};
 use clap::{Parser, Subcommand};
 
 use crate::api::{CbdClient, Document};
 use crate::convert::{Converted, README, convert};
 use crate::history::{ActHistory, EditionData, RelatedAct};
-use crate::store::{SavedText, Store, StoredAct};
+use crate::store::{SavedText, Store, StoredAct, bishkek_today};
 
 #[derive(Parser)]
 #[command(version, about = "Законы Кыргызстана: cbd.minjust.gov.kg -> Markdown")]
@@ -171,8 +170,7 @@ async fn build(store: &Store, codes: &[String], out: &Path) -> Result<()> {
         histories.push(load_history(store, act).await?);
     }
     // «Сегодня» — по Бишкеку: от него зависит, какие законы уже вступили в силу.
-    let today = (Utc::now() + TimeDelta::hours(6)).date_naive();
-    let history = history::build(&histories, today)?;
+    let history = history::build(&histories, bishkek_today())?;
     for warning in &history.warnings {
         println!("! {warning}");
     }
@@ -211,6 +209,7 @@ async fn load_history(store: &Store, act: StoredAct) -> Result<ActHistory> {
             document.editions.len()
         );
     }
+    let seen_in_force = store.laws_seen_in_force().await?;
     let references = document.document_references.into_iter();
     Ok(ActHistory {
         number: act
@@ -226,8 +225,11 @@ async fn load_history(store: &Store, act: StoredAct) -> Result<ActHistory> {
         references: references
             .map(|r| RelatedAct {
                 document_code: r.document_code,
+                in_force: r.in_force(),
+                in_force_seen: i64::try_from(r.document_code)
+                    .ok()
+                    .and_then(|code| seen_in_force.get(&code).copied()),
                 name: r.name_ru.unwrap_or_default(),
-                in_force: r.status.and_then(|s| s.name_rus).as_deref() != Some("Не вступил в силу"),
             })
             .collect(),
         code,

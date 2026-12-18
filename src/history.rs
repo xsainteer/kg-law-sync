@@ -38,6 +38,8 @@ pub struct RelatedAct {
     pub document_code: u64,
     pub name: String,
     pub in_force: bool,
+    /// Был «не вступившим» при прошлой загрузке; день, когда заметили смену статуса.
+    pub in_force_seen: Option<NaiveDate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,7 +107,7 @@ pub fn build(acts: &[ActHistory], today: NaiveDate) -> Result<History> {
             let released = match &in_force {
                 InForce::On(date) if *date <= law.date => continue,
                 InForce::On(date) => (*date <= today).then_some(*date),
-                InForce::When(_) => notice_dropped(&acts[a], e, *law),
+                InForce::When(_) => released_on(&acts[a], e, *law),
             };
             if let Some(date) = released {
                 events.insert((date, Event::Release(*law)));
@@ -254,17 +256,23 @@ fn in_force(
         ));
     }
     // Баннер бывает и забыт; тогда остаётся статус закона на сайте.
-    let not_in_force = related(act, law).is_some_and(|r| !r.in_force);
+    let awaited = related(act, law).is_some_and(|r| !r.in_force || r.in_force_seen.is_some());
     found
         .into_iter()
         .next()
-        .or_else(|| not_in_force.then(|| InForce::When("срок на сайте не указан".to_string())))
+        .or_else(|| awaited.then(|| InForce::When("срок на сайте не указан".to_string())))
 }
 
-/// Дата первой следующей редакции, где сайт уже не предупреждает об этом законе.
-fn notice_dropped(act: &ActHistory, edition: usize, law: Law) -> Option<NaiveDate> {
-    if related(act, law).is_some_and(|r| !r.in_force) {
-        return None;
+/// Когда снять пометку без точного срока: в день, когда заметили смену статуса, а если
+/// не застали её — с датой первой следующей редакции, где сайт уже не предупреждает о законе.
+fn released_on(act: &ActHistory, edition: usize, law: Law) -> Option<NaiveDate> {
+    if let Some(related) = related(act, law) {
+        if !related.in_force {
+            return None;
+        }
+        if related.in_force_seen.is_some() {
+            return related.in_force_seen;
+        }
     }
     act.editions[edition + 1..]
         .iter()
@@ -438,7 +446,7 @@ fn release_message(law: Law, date: NaiveDate, released: &[Pending]) -> String {
     format!(
         "Снята пометка о вступлении в силу: Закон КР {law}\n\n\
          Срок был: {terms}.\n\
-         Точная дата неизвестна: начиная с этой даты сайт больше не предупреждает о законе.\n"
+         Точная дата неизвестна: с этого дня сайт не отмечает закон как не вступивший.\n"
     )
 }
 
@@ -658,6 +666,34 @@ mod tests {
         assert_eq!(commits[3].committer.email, "prezident@laws.invalid");
         assert!(commits[3].message.contains("Изменено: статья 1\n"));
         assert!(commits[3].message.contains("\nIn-force: 2025-07-01\n"));
+    }
+
+    /// Баннера нет, только статус на сайте. Его смена добавляет коммит, а прежние не меняет.
+    #[test]
+    fn status_change_appends_commit() {
+        let old = "<p>КОДЕКС<p><b>Статья 1. А</b><p>Старый.";
+        let new = "<p>КОДЕКС<p><b>Статья 1. А</b><p>Новый.\
+                   <p>(В редакции Закона КР от 1 марта 2025 года № 7)";
+        let editions = [("2025-01-10", old), ("2025-03-01", new)];
+        let commits = |in_force: bool, in_force_seen: Option<NaiveDate>| {
+            let mut act = act("3-1", "Уголовный кодекс", 5, &editions);
+            act.references.push(RelatedAct {
+                document_code: 70,
+                name: "Закон КР от 1 марта 2025 года № 7 \"О внесении изменений\"".into(),
+                in_force,
+                in_force_seen,
+            });
+            let history = build(&[act], day("2025-07-01")).unwrap();
+            let text = |c: &Commit| format!("{c:?}");
+            history.commits.iter().map(text).collect::<Vec<_>>()
+        };
+        let before = commits(false, None);
+        assert!(before[2].contains("срок на сайте не указан"));
+        let after = commits(true, Some(day("2025-04-05")));
+        assert_eq!(after[..3], before[..]);
+        assert_eq!(after.len(), 4);
+        assert!(after[3].contains("2025-04-05"));
+        assert!(!after[3].contains("pending"));
     }
 
     #[test]

@@ -1,9 +1,10 @@
 //! SQLite-хранилище сырых данных: акты, редакции, тексты редакций.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::{NaiveDate, Utc};
+use chrono::{NaiveDate, TimeDelta, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
@@ -113,8 +114,40 @@ impl Store {
             .await
             .with_context(|| format!("не сохранил редакцию {}", e.id))?;
         }
+        for r in &doc.document_references {
+            let code = i64::try_from(r.document_code)?;
+            if r.in_force() {
+                sqlx::query(
+                    "UPDATE awaited_laws SET in_force_seen = ?
+                     WHERE document_code = ? AND in_force_seen IS NULL",
+                )
+                .bind(bishkek_today())
+                .bind(code)
+                .execute(&mut *tx)
+                .await?;
+            } else if let Some(name) = &r.name_ru {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO awaited_laws (document_code, name) VALUES (?, ?)",
+                )
+                .bind(code)
+                .bind(name)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Законы, которые были «не вступившими», а потом сменили статус: код -> когда заметили.
+    pub async fn laws_seen_in_force(&self) -> Result<HashMap<i64, NaiveDate>> {
+        let rows: Vec<(i64, NaiveDate)> = sqlx::query_as(
+            "SELECT document_code, in_force_seen FROM awaited_laws
+             WHERE in_force_seen IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
     }
 
     pub async fn has_text(&self, edition_id: u64, lang: &str) -> Result<bool> {
@@ -199,6 +232,11 @@ fn sha256_hex(text: &str) -> String {
         .collect()
 }
 
+/// Сегодня по Бишкеку (UTC+6).
+pub fn bishkek_today() -> NaiveDate {
+    (Utc::now() + TimeDelta::hours(6)).date_naive()
+}
+
 fn now() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
@@ -247,6 +285,27 @@ mod tests {
         let acts = store.acts().await.unwrap();
         assert_eq!(acts.len(), 1);
         assert!(acts[0].name.contains("Трудовой кодекс"));
+    }
+
+    #[tokio::test]
+    async fn remembers_when_law_came_into_force() {
+        let store = in_memory().await;
+        let card = |status: &str| -> Document {
+            serde_json::from_value(serde_json::json!({
+                "documentCode": 1,
+                "documentReferences": [
+                    {"documentCode": 7, "nameRu": "Закон", "status": {"nameRus": status}},
+                    {"documentCode": 8, "nameRu": "Другой", "status": {"nameRus": "Действует"}},
+                ],
+            }))
+            .unwrap()
+        };
+        for (status, seen) in [("Не вступил в силу", 0), ("Действует", 1)] {
+            store.save_act("3-1", &card(status), "{}").await.unwrap();
+            assert_eq!(store.laws_seen_in_force().await.unwrap().len(), seen);
+        }
+        let seen = store.laws_seen_in_force().await.unwrap();
+        assert_eq!(seen[&7], bishkek_today());
     }
 
     #[test]
