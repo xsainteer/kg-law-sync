@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use crate::api::{CbdClient, Document};
+use crate::api::{CbdClient, Document, Edition};
 use crate::convert::{Converted, README, convert};
 use crate::history::{ActHistory, EditionData, RelatedAct};
 use crate::store::{SavedText, Store, StoredAct, bishkek_today};
@@ -39,11 +39,14 @@ enum Command {
         #[arg(long, default_value = "ru", value_parser = ["ru", "kg"])]
         lang: String,
         /// Пауза перед каждым запросом, секунд
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = 10)]
         pause: u64,
         /// Скачать заново и уже имеющиеся редакции, чтобы найти правки задним числом
         #[arg(long)]
         refresh: bool,
+        /// Только показать список редакций: один запрос, тексты не скачиваются
+        #[arg(long, conflicts_with = "refresh")]
+        list: bool,
     },
     /// Превратить скачанные редакции акта (русский текст) в Markdown по статьям
     Convert {
@@ -67,7 +70,15 @@ async fn main() -> Result<()> {
             lang,
             pause,
             refresh,
-        } => fetch(&store, &code, &lang, Duration::from_secs(pause), refresh).await,
+            list,
+        } => {
+            let client = CbdClient::new(Duration::from_secs(pause))?;
+            if list {
+                list_editions(&store, &client, &code, &lang).await
+            } else {
+                fetch(&store, &client, &code, &lang, refresh).await
+            }
+        }
         Command::Convert { code } => {
             convert_act(&store, &code, &cli.data.join("markdown").join(&code)).await
         }
@@ -75,20 +86,42 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn fetch(
+async fn fetch_card(
     store: &Store,
+    client: &CbdClient,
     code: &str,
     lang: &str,
-    pause: Duration,
-    refresh: bool,
-) -> Result<()> {
-    let client = CbdClient::new(pause)?;
+) -> Result<Vec<Edition>> {
     let (doc, raw) = client.get_document(code, lang).await?;
     store.save_act(code, &doc, &raw).await?;
     println!("{}", doc.name_rus.as_deref().unwrap_or(code));
 
     let mut editions = doc.editions;
     editions.sort_by_key(|e| e.edition_code);
+    Ok(editions)
+}
+
+async fn list_editions(store: &Store, client: &CbdClient, code: &str, lang: &str) -> Result<()> {
+    let editions = fetch_card(store, client, code, lang).await?;
+    let mut saved = 0;
+    for e in &editions {
+        let has_text = store.has_text(e.id, lang).await?;
+        saved += usize::from(has_text);
+        let mark = if has_text { " (скачана)" } else { "" };
+        println!("  [{}] {} id {}{mark}", e.edition_code, e.name_rus, e.id);
+    }
+    println!("Редакций: {}, скачано {saved}.", editions.len());
+    Ok(())
+}
+
+async fn fetch(
+    store: &Store,
+    client: &CbdClient,
+    code: &str,
+    lang: &str,
+    refresh: bool,
+) -> Result<()> {
+    let editions = fetch_card(store, client, code, lang).await?;
     let (mut new, mut changed, mut skipped) = (0, 0, 0);
     for e in &editions {
         if !refresh && store.has_text(e.id, lang).await? {
