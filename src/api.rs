@@ -1,12 +1,15 @@
 //! Клиент JSON API сайта cbd.minjust.gov.kg.
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use regex::Regex;
 use serde::Deserialize;
 
+use crate::http::SlowClient;
+
 const BASE_URL: &str = "https://cbd.minjust.gov.kg/api/v1";
-const MAX_ATTEMPTS: u32 = 5;
 
 /// Ответ `GetDocument?DocumentCode=3-45&lang=ru`: карточка акта.
 #[derive(Debug, Deserialize)]
@@ -82,24 +85,16 @@ impl EditionText {
 }
 
 pub struct CbdClient {
-    http: reqwest::Client,
-    /// Пауза перед каждым запросом, чтобы не нагружать сайт.
-    pause: Duration,
+    http: SlowClient,
     base_url: String,
 }
 
 impl CbdClient {
     /// Адрес API можно подменить переменной окружения `CBD_BASE_URL`.
     pub fn new(pause: Duration) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .user_agent("kg-law-sync/0.2 (pet project; slow, polite crawler)")
-            .timeout(Duration::from_secs(120))
-            .build()
-            .context("не удалось создать HTTP-клиент")?;
         let base_url = std::env::var("CBD_BASE_URL").unwrap_or_else(|_| BASE_URL.to_string());
         Ok(Self {
-            http,
-            pause,
+            http: SlowClient::new(pause)?,
             base_url,
         })
     }
@@ -108,61 +103,62 @@ impl CbdClient {
     pub async fn get_document(&self, code: &str, lang: &str) -> Result<(Document, String)> {
         let url = format!("{}/GetDocument", self.base_url);
         let raw = self
-            .get_text_with_retry(&url, &[("DocumentCode", code), ("lang", lang)])
+            .http
+            .get_text(&url, &[("DocumentCode", code), ("lang", lang)])
             .await?;
         let doc = serde_json::from_str(&raw)
             .with_context(|| format!("не разобрал JSON GetDocument для {code}"))?;
         Ok((doc, raw))
     }
 
+    /// Номера файлов карты сайта.
+    pub async fn site_map(&self) -> Result<Vec<u32>> {
+        let url = format!("{}/SiteMap/v1-docs-main-sitemap.xml", self.base_url);
+        let files = map_files(&self.http.get_text(&url, &[]).await?);
+        if files.is_empty() {
+            bail!("{url}: в карте сайта нет файлов");
+        }
+        Ok(files)
+    }
+
+    /// Редакции из одного файла карты: id и код акта.
+    pub async fn site_map_file(&self, file: u32) -> Result<Vec<(i64, String)>> {
+        let url = format!("{}/SiteMap/{file}.xml", self.base_url);
+        Ok(map_editions(&self.http.get_text(&url, &[]).await?))
+    }
+
     pub async fn get_edition(&self, edition_id: u64, lang: &str) -> Result<EditionText> {
         let url = format!("{}/GetEdition", self.base_url);
         let id = edition_id.to_string();
         let raw = self
-            .get_text_with_retry(&url, &[("editionId", id.as_str()), ("lang", lang)])
+            .http
+            .get_text(&url, &[("editionId", id.as_str()), ("lang", lang)])
             .await?;
         serde_json::from_str(&raw)
             .with_context(|| format!("не разобрал JSON GetEdition для {edition_id}"))
     }
+}
 
-    /// GET с повторами на 5xx, 429 и сетевых сбоях. Ожидание растёт: pause, 2*pause, 4*pause...
-    async fn get_text_with_retry(&self, url: &str, query: &[(&str, &str)]) -> Result<String> {
-        let mut attempt: u32 = 0;
-        loop {
-            attempt += 1;
-            tokio::time::sleep(self.pause).await;
+/// Номера файлов из оглавления карты сайта: `.../SiteMap/376.xml`.
+fn map_files(index: &str) -> Vec<u32> {
+    static FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/SiteMap/(\d+)\.xml").unwrap());
+    let mut files: Vec<u32> = FILE
+        .captures_iter(index)
+        .filter_map(|caps| caps[1].parse().ok())
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
 
-            match self.try_get(url, query).await {
-                Ok((status, text)) if status.is_success() => return Ok(text),
-                Ok((status, _)) => {
-                    let retryable = status.is_server_error() || status.as_u16() == 429;
-                    if !retryable || attempt >= MAX_ATTEMPTS {
-                        bail!("{url}: HTTP {status} (попытка {attempt}/{MAX_ATTEMPTS})");
-                    }
-                    eprintln!("  {url}: HTTP {status}, повторю ({attempt}/{MAX_ATTEMPTS})");
-                }
-                Err(err) => {
-                    if attempt >= MAX_ATTEMPTS {
-                        return Err(err).context(format!("{url}: сеть не отвечает"));
-                    }
-                    eprintln!("  {url}: ошибка сети: {err}, повторю ({attempt}/{MAX_ATTEMPTS})");
-                }
-            }
-
-            tokio::time::sleep(self.pause * 2u32.pow(attempt - 1)).await;
-        }
-    }
-
-    /// Тело читаем здесь же, чтобы обрыв посреди ответа тоже приводил к повтору.
-    async fn try_get(
-        &self,
-        url: &str,
-        query: &[(&str, &str)],
-    ) -> reqwest::Result<(reqwest::StatusCode, String)> {
-        let response = self.http.get(url).query(query).send().await?;
-        let status = response.status();
-        Ok((status, response.text().await?))
-    }
+/// Редакции из файла карты: `/3-38/edition/62179/ru` -> (62179, 3-38).
+fn map_editions(file: &str) -> Vec<(i64, String)> {
+    static EDITION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"/([\w-]+)/edition/(\d+)/ru\b").unwrap());
+    EDITION
+        .captures_iter(file)
+        .filter_map(|caps| Some((caps[2].parse().ok()?, caps[1].to_string())))
+        .collect()
 }
 
 #[cfg(test)]
@@ -178,6 +174,18 @@ mod tests {
         assert_eq!(doc.editions[0].id, 25298);
         assert_eq!(doc.editions[0].edition_code, 10);
         assert_eq!(doc.editions[7].name_rus, "06.11.2026");
+    }
+
+    #[test]
+    fn reads_site_map() {
+        let index = "<loc>https://cbd.minjust.gov.kg/api/v1/SiteMap/2.xml</loc>\
+                     <loc>https://cbd.minjust.gov.kg/api/v1/SiteMap/10.xml</loc>";
+        assert_eq!(map_files(index), [2, 10]);
+        let file = "<loc>https://cbd.minjust.gov.kg/3-38/edition/62179/ru</loc>\
+                    <loc>https://cbd.minjust.gov.kg/3-38/edition/62179/kg</loc>\
+                    <loc>https://cbd.minjust.gov.kg/111527/edition/5/ru</loc>";
+        let expected = [(62179, "3-38".to_string()), (5, "111527".to_string())];
+        assert_eq!(map_editions(file), expected);
     }
 
     #[test]

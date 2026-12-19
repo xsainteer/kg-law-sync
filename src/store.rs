@@ -10,6 +10,7 @@ use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
 
 use crate::api::{Document, Edition};
+use crate::kenesh::{Bill, Vote};
 
 pub struct Store {
     pool: SqlitePool,
@@ -204,6 +205,111 @@ impl Store {
         .bind(code)
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    pub async fn save_catalog(&self, file: u32, editions: &[(i64, String)]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for (edition, act) in editions {
+            sqlx::query(
+                "INSERT INTO catalog (edition_id, act_code, map_file) VALUES (?, ?, ?)
+                 ON CONFLICT (edition_id) DO UPDATE SET
+                    act_code = excluded.act_code, map_file = excluded.map_file",
+            )
+            .bind(edition)
+            .bind(act)
+            .bind(file)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Последний прочитанный файл карты: он ещё мог пополниться.
+    pub async fn last_map_file(&self) -> Result<Option<u32>> {
+        Ok(sqlx::query_scalar("SELECT max(map_file) FROM catalog")
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    /// Число актов и редакций в каталоге.
+    pub async fn catalog_size(&self) -> Result<(i64, i64)> {
+        Ok(
+            sqlx::query_as("SELECT count(DISTINCT act_code), count(*) FROM catalog")
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Акты каталога, у которых скачаны не все тексты.
+    pub async fn acts_to_fetch(&self, lang: &str) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT act_code FROM catalog c
+             WHERE NOT EXISTS (
+                SELECT 1 FROM edition_texts t WHERE t.edition_id = c.edition_id AND t.lang = ?)
+             GROUP BY act_code ORDER BY min(edition_id)",
+        )
+        .bind(lang)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Карточка сохраняется отдельно и при обновлении списка остаётся.
+    pub async fn save_bills(&self, bills: &[Bill]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for bill in bills {
+            sqlx::query(
+                "INSERT INTO bills (id, name, initiator, signed) VALUES (?, ?, ?, ?)
+                 ON CONFLICT (id) DO UPDATE SET name = excluded.name,
+                    initiator = excluded.initiator, signed = excluded.signed",
+            )
+            .bind(bill.id)
+            .bind(&bill.name)
+            .bind(&bill.initiator)
+            .bind(bill.signed)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn save_bill_card(&self, id: i64, card: &str) -> Result<()> {
+        sqlx::query("UPDATE bills SET card = ? WHERE id = ?")
+            .bind(card)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn bills(&self) -> Result<Vec<Bill>> {
+        Ok(
+            sqlx::query_as("SELECT id, name, initiator, signed, card FROM bills ORDER BY id")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn save_votes(&self, votes: &[Vote]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for vote in votes {
+            sqlx::query("INSERT INTO votes (date, description) VALUES (?, ?)")
+                .bind(vote.date)
+                .bind(&vote.description)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn votes(&self) -> Result<Vec<Vote>> {
+        Ok(
+            sqlx::query_as("SELECT date, description FROM votes ORDER BY id")
+                .fetch_all(&self.pool)
+                .await?,
+        )
     }
 
     async fn latest_hash(&self, edition_id: u64, lang: &str) -> Result<Option<String>> {

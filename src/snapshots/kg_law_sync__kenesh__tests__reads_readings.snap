@@ -1,0 +1,9 @@
+---
+source: src/kenesh.rs
+expression: dates
+---
+[
+    "2026-06-03",
+    "2026-06-25",
+    "2026-10-15",
+]

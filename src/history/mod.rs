@@ -20,11 +20,12 @@ use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 
 use crate::cleanup::clean;
 use crate::convert::{Converted, README};
+use crate::initiators::{Initiative, LawTitle};
 use crate::law::Law;
 use in_force::{InForce, Pending, code_in_force, in_force, released_on};
-use laws::{drop_status_edition, edition_laws, repealed_by};
+use laws::{drop_status_edition, edition_laws, law_title, repealed_by};
 use message::{law_message, merge_message, release_message};
-use names::{PARLIAMENT, act_dir, body, president, robot, version_tag};
+use names::{PARLIAMENT, act_dir, body, president, robot, short_title, version_tag};
 
 #[derive(Clone)]
 pub struct ActHistory {
@@ -136,12 +137,32 @@ struct Schedule {
     pending: BTreeMap<Law, Vec<Pending>>,
 }
 
-pub fn build(acts: &[ActHistory], today: NaiveDate) -> Result<History> {
+/// Законы истории с названиями: по ним ищутся инициаторы.
+pub fn law_titles(acts: &[ActHistory]) -> Result<Vec<LawTitle>> {
+    let plan = plan(acts.to_vec(), &mut Vec::new())?;
+    let titles = plan.steps.iter().map(|(law, editions)| LawTitle {
+        law: *law,
+        title: editions
+            .iter()
+            .find_map(|step| law_title(&plan.acts[step.act], *step, *law)),
+        codes: editions
+            .iter()
+            .map(|step| short_title(&plan.acts[step.act]))
+            .collect(),
+    });
+    Ok(titles.collect())
+}
+
+pub fn build(
+    acts: &[ActHistory],
+    initiatives: &BTreeMap<Law, Initiative>,
+    today: NaiveDate,
+) -> Result<History> {
     let mut warnings = Vec::new();
     let plan = plan(acts.to_vec(), &mut warnings)?;
     let schedule = schedule(&plan, today, &mut warnings);
 
-    let mut writer = Writer::new(&plan, schedule.pending);
+    let mut writer = Writer::new(&plan, initiatives, schedule.pending);
     if let Some((date, _)) = schedule.events.first() {
         writer.push(None, readme_commit(*date));
     }
@@ -251,6 +272,7 @@ fn schedule(plan: &Plan, today: NaiveDate, warnings: &mut Vec<String>) -> Schedu
 /// Проходит события по порядку и помнит, что сейчас лежит в репозитории.
 struct Writer<'a> {
     plan: &'a Plan,
+    initiatives: &'a BTreeMap<Law, Initiative>,
     /// Ещё не наступившие законы.
     upcoming: BTreeMap<Law, Vec<Pending>>,
     /// Принятые, но не вступившие в силу изменения.
@@ -265,9 +287,14 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    fn new(plan: &'a Plan, upcoming: BTreeMap<Law, Vec<Pending>>) -> Self {
+    fn new(
+        plan: &'a Plan,
+        initiatives: &'a BTreeMap<Law, Initiative>,
+        upcoming: BTreeMap<Law, Vec<Pending>>,
+    ) -> Self {
         Self {
             plan,
+            initiatives,
             upcoming,
             active: Vec::new(),
             current: vec![None; plan.acts.len()],
@@ -341,7 +368,14 @@ impl<'a> Writer<'a> {
                 self.retire(*old);
             }
         }
-        let message = law_message(acts, law, editions, &pending, &replaced);
+        let message = law_message(
+            acts,
+            law,
+            editions,
+            &pending,
+            &replaced,
+            self.initiatives.get(&law),
+        );
         self.active.extend(pending);
         let commit = Commit {
             when: law.date.and_time(NaiveTime::MIN) + chrono::TimeDelta::hours(12),
@@ -567,7 +601,7 @@ mod tests {
             ),
         ];
         let subjects = |today: &str| -> Vec<String> {
-            let commits = build(&acts, day(today)).unwrap().commits;
+            let commits = build(&acts, &BTreeMap::new(), day(today)).unwrap().commits;
             let subject = |c: &Commit| c.message.lines().next().unwrap().to_string();
             commits.iter().map(subject).collect()
         };
@@ -582,7 +616,9 @@ mod tests {
         assert_eq!(subjects("2025-07-01"), expected);
         assert_eq!(subjects("2025-06-30"), expected[..5]);
 
-        let commits = build(&acts, day("2025-07-01")).unwrap().commits;
+        let commits = build(&acts, &BTreeMap::new(), day("2025-07-01"))
+            .unwrap()
+            .commits;
         let article = |commit: usize, name: &str| {
             commits[commit].dirs["kg/kodeksy/ugolovnyy-kodeks"][name].clone()
         };
@@ -616,7 +652,7 @@ mod tests {
                 in_force,
                 in_force_seen,
             });
-            let history = build(&[act], day("2025-07-01")).unwrap();
+            let history = build(&[act], &BTreeMap::new(), day("2025-07-01")).unwrap();
             let text = |c: &Commit| format!("{c:?}");
             history.commits.iter().map(text).collect::<Vec<_>>()
         };
@@ -653,7 +689,7 @@ mod tests {
             ),
             act("3-2", "Трудовой кодекс", 23, &[("2025-01-10", new)]),
         ];
-        let history = build(&acts, day("2025-07-01")).unwrap();
+        let history = build(&acts, &BTreeMap::new(), day("2025-07-01")).unwrap();
         assert!(history.warnings.is_empty());
         assert_eq!(history.commits.len(), 4);
         assert_eq!(
@@ -692,7 +728,7 @@ mod tests {
         acts[0].name = "Кодекс КР от 1 октября 1997 года № 68 \
                         \"Уголовный кодекс Кыргызской Республики от 1 октября 1997 года № 68\""
             .into();
-        let history = build(&acts, day("2025-07-01")).unwrap();
+        let history = build(&acts, &BTreeMap::new(), day("2025-07-01")).unwrap();
         assert!(history.warnings.is_empty(), "{:?}", history.warnings);
         let parents: Vec<&[usize]> = history.commits.iter().map(|c| &c.parents[..]).collect();
         // Описание, старый кодекс, новый в ветке, правка старого, слияние.
@@ -709,7 +745,7 @@ mod tests {
                 .join("-----\n")
         );
 
-        let history = build(&acts, day("2018-12-31")).unwrap();
+        let history = build(&acts, &BTreeMap::new(), day("2018-12-31")).unwrap();
         assert_eq!(history.main, 3);
         assert_eq!(history.branches["ugolovnyy-kodeks-2017"], 2);
         assert!(history.tags.is_empty());
@@ -719,6 +755,13 @@ mod tests {
     fn refuses_edition_without_known_law() {
         let html = "<p>КОДЕКС<p><b>Статья 1. А</b>";
         let editions = [("2025-01-10", html), ("2025-03-01", html)];
-        assert!(build(&[act("3-1", "Кодекс", 5, &editions)], day("2025-07-01")).is_err());
+        assert!(
+            build(
+                &[act("3-1", "Кодекс", 5, &editions)],
+                &BTreeMap::new(),
+                day("2025-07-01")
+            )
+            .is_err()
+        );
     }
 }

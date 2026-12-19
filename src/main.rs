@@ -5,6 +5,9 @@ mod cleanup;
 mod convert;
 mod git;
 mod history;
+mod http;
+mod initiators;
+mod kenesh;
 mod law;
 mod store;
 
@@ -18,6 +21,8 @@ use clap::{Parser, Subcommand};
 use crate::api::{CbdClient, Document, Edition};
 use crate::convert::{Converted, README, convert};
 use crate::history::{ActHistory, EditionData, RelatedAct};
+use crate::http::Blocked;
+use crate::kenesh::KeneshClient;
 use crate::store::{SavedText, Store, StoredAct, bishkek_today};
 
 #[derive(Parser)]
@@ -32,10 +37,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Прочитать карту сайта: какие акты и редакции на нём есть
+    Catalog {
+        /// Пауза перед каждым запросом, секунд
+        #[arg(long, default_value_t = 10)]
+        pause: u64,
+    },
     /// Скачать в базу все редакции акта
     Fetch {
         /// Код акта на сайте, например 3-45
-        code: String,
+        #[arg(required_unless_present = "all")]
+        code: Option<String>,
+        /// Скачать все акты из каталога (сначала нужна команда catalog)
+        #[arg(long, conflicts_with_all = ["code", "refresh", "list"])]
+        all: bool,
         /// Язык: ru или kg
         #[arg(long, default_value = "ru", value_parser = ["ru", "kg"])]
         lang: String,
@@ -54,6 +69,14 @@ enum Command {
         /// Код акта на сайте, например 3-45
         code: String,
     },
+    /// Скачать, кто внёс законы: законопроекты kenesh.kg и голосования 2016–2020 годов
+    FetchInitiators {
+        /// Пауза перед каждым запросом, секунд
+        #[arg(long, default_value_t = 10)]
+        pause: u64,
+    },
+    /// Показать, для каких законов найден инициатор и откуда
+    Initiators,
     /// Собрать git-репозиторий законов из скачанных актов (история строится заново)
     Build {
         /// Коды актов; без них — все скачанные
@@ -66,14 +89,21 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let store = Store::open(&cli.data.join("kg-law-sync.db")).await?;
     match cli.command {
+        Command::Catalog { pause } => {
+            catalog(&store, &CbdClient::new(Duration::from_secs(pause))?).await
+        }
         Command::Fetch {
             code,
+            all,
             lang,
             pause,
             refresh,
             list,
         } => {
             let client = CbdClient::new(Duration::from_secs(pause))?;
+            let Some(code) = code.filter(|_| !all) else {
+                return fetch_all(&store, &client, &lang).await;
+            };
             if list {
                 list_editions(&store, &client, &code, &lang).await
             } else {
@@ -83,8 +113,56 @@ async fn main() -> Result<()> {
         Command::Convert { code } => {
             convert_act(&store, &code, &cli.data.join("markdown").join(&code)).await
         }
+        Command::FetchInitiators { pause } => {
+            fetch_initiators(&store, &KeneshClient::new(Duration::from_secs(pause))?).await
+        }
+        Command::Initiators => print_initiators(&store).await,
         Command::Build { codes } => build(&store, &codes, &cli.data.join("laws")).await,
     }
+}
+
+/// Файлы карты идут по порядку id редакций, поэтому прочитанные, кроме последнего, не меняются.
+async fn catalog(store: &Store, client: &CbdClient) -> Result<()> {
+    let files = client.site_map().await?;
+    let from = store.last_map_file().await?.unwrap_or(0);
+    let last = files.last().copied().unwrap_or(0);
+    for file in files.into_iter().filter(|file| *file >= from) {
+        let editions = client.site_map_file(file).await?;
+        store.save_catalog(file, &editions).await?;
+        println!("Файл карты {file} из {last}: редакций {}", editions.len());
+    }
+    let (acts, editions) = store.catalog_size().await?;
+    println!("В каталоге актов: {acts}, редакций: {editions}.");
+    Ok(())
+}
+
+/// Сломанный акт пропускаем, но если ошибки идут подряд, дело, скорее всего, в сайте.
+async fn fetch_all(store: &Store, client: &CbdClient, lang: &str) -> Result<()> {
+    const MAX_FAILURES_IN_ROW: usize = 5;
+    let (acts, _) = store.catalog_size().await?;
+    if acts == 0 {
+        bail!("каталог пуст, сначала: kg-law-sync catalog");
+    }
+    let codes = store.acts_to_fetch(lang).await?;
+    let mut failed: Vec<&str> = Vec::new();
+    let mut in_row = 0;
+    for (i, code) in codes.iter().enumerate() {
+        println!("Акт {} из {}: {code}", i + 1, codes.len());
+        let Err(err) = fetch(store, client, code, lang, false).await else {
+            in_row = 0;
+            continue;
+        };
+        in_row += 1;
+        if err.is::<Blocked>() || in_row == MAX_FAILURES_IN_ROW {
+            return Err(err);
+        }
+        eprintln!("  ! {code} пропущен: {err:#}");
+        failed.push(code);
+    }
+    if !failed.is_empty() {
+        println!("Не скачаны ({}): {}", failed.len(), failed.join(", "));
+    }
+    Ok(())
 }
 
 async fn fetch_card(
@@ -185,7 +263,63 @@ fn find_act(acts: Vec<StoredAct>, code: &str) -> Result<StoredAct> {
         .with_context(|| format!("нет русских текстов {code}, сначала: kg-law-sync fetch {code}"))
 }
 
-async fn build(store: &Store, codes: &[String], out: &Path) -> Result<()> {
+/// Список проектов качается целиком: их статусы меняются. Карточки — только для наших законов.
+async fn fetch_initiators(store: &Store, client: &KeneshClient) -> Result<()> {
+    let laws = history::law_titles(&load_histories(store, &[]).await?)?;
+
+    let mut count = 0;
+    for page in 0.. {
+        let (bills, total) = client.page(page).await?;
+        store.save_bills(&bills).await?;
+        count += bills.len();
+        println!("Законопроекты: {count} из {total}");
+        if bills.is_empty() || count >= total {
+            break;
+        }
+    }
+    // Таблица закончена в 2020 году, второй раз качать незачем.
+    if store.votes().await?.is_empty() {
+        let votes = client.votes().await?;
+        store.save_votes(&votes).await?;
+        println!("Голосования: {}", votes.len());
+    }
+
+    let bills = store.bills().await?;
+    let missing: Vec<_> = initiators::match_bills(&laws, &bills)
+        .into_iter()
+        .filter(|(_, bill)| bill.card.is_none())
+        .collect();
+    for (i, (law, bill)) in missing.iter().enumerate() {
+        let card = client.card(bill.id).await?;
+        store.save_bill_card(bill.id, &card).await?;
+        println!("Карточки: {} из {}, закон {law}", i + 1, missing.len());
+    }
+    Ok(())
+}
+
+async fn print_initiators(store: &Store) -> Result<()> {
+    let laws = history::law_titles(&load_histories(store, &[]).await?)?;
+    let found = initiators::find(&laws, &store.bills().await?, &store.votes().await?)?;
+    for law in &laws {
+        println!("Закон {}", law.law);
+        println!(
+            "  {}",
+            law.title.as_deref().unwrap_or("название неизвестно")
+        );
+        match found.get(&law.law) {
+            Some(i) => println!("  внёс: {}\n  источник: {}", i.initiator, i.source),
+            None => println!("  инициатор не найден"),
+        }
+    }
+    println!(
+        "Инициатор найден у {} законов из {}.",
+        found.len(),
+        laws.len()
+    );
+    Ok(())
+}
+
+async fn load_histories(store: &Store, codes: &[String]) -> Result<Vec<ActHistory>> {
     let mut acts = store.acts().await?;
     if !codes.is_empty() {
         for code in codes {
@@ -203,8 +337,15 @@ async fn build(store: &Store, codes: &[String], out: &Path) -> Result<()> {
     for act in acts {
         histories.push(load_history(store, act).await?);
     }
+    Ok(histories)
+}
+
+async fn build(store: &Store, codes: &[String], out: &Path) -> Result<()> {
+    let histories = load_histories(store, codes).await?;
+    let laws = history::law_titles(&histories)?;
+    let initiatives = initiators::find(&laws, &store.bills().await?, &store.votes().await?)?;
     // «Сегодня» — по Бишкеку: от него зависит, какие законы уже вступили в силу.
-    let history = history::build(&histories, bishkek_today())?;
+    let history = history::build(&histories, &initiatives, bishkek_today())?;
     for warning in &history.warnings {
         println!("! {warning}");
     }

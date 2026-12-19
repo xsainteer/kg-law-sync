@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
 
-use super::{ActHistory, EditionData, RelatedAct};
+use super::{ActHistory, EditionData, EditionRef, RelatedAct};
 use crate::convert::README;
 use crate::law::{Law, find_laws};
 
@@ -101,6 +101,17 @@ pub fn edition_laws(act: &ActHistory, warnings: &mut Vec<String>) -> Result<Vec<
         laws.push(law);
     }
     Ok(laws)
+}
+
+/// Название закона без даты и номера; у самого кодекса — название акта.
+pub fn law_title(act: &ActHistory, step: EditionRef, law: Law) -> Option<String> {
+    let name = if step.is_base() {
+        &act.name
+    } else {
+        &related(act, law)?.name
+    };
+    let (_, title) = name.split_once(['"', '«', '“'])?;
+    Some(title.trim().trim_end_matches(['"', '»', '”']).to_string())
 }
 
 /// Карточка изменяющего закона среди связанных актов.

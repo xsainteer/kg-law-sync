@@ -9,6 +9,7 @@ use super::laws::related;
 use super::names::{short_title, version_tag};
 use super::{ActHistory, EditionRef, Successor, changes};
 use crate::convert::file_label;
+use crate::initiators::Initiative;
 use crate::law::Law;
 
 pub fn law_message(
@@ -17,6 +18,7 @@ pub fn law_message(
     editions: &[EditionRef],
     pending: &[Pending],
     replaced: &[(usize, &Successor)],
+    initiative: Option<&Initiative>,
 ) -> String {
     let titles = |base: bool| -> String {
         let titles: Vec<String> = editions
@@ -78,6 +80,14 @@ pub fn law_message(
         if let Some(date) = acts[step.act].editions[step.edition].text.adopted {
             trailers.push(format!("Adopted: {date}"));
         }
+    }
+    if let Some(initiative) = initiative {
+        trailers.push(format!("Initiated-by: {}", initiative.initiator));
+        if !initiative.readings.is_empty() {
+            let dates: Vec<String> = initiative.readings.iter().map(|d| d.to_string()).collect();
+            trailers.push(format!("Readings: {}", dates.join(", ")));
+        }
+        trailers.push(format!("Initiator-Source: {}", initiative.source));
     }
     if let (true, Some(related)) = (base.is_empty(), related) {
         trailers.push(format!(

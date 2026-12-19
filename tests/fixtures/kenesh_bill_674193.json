@@ -1,0 +1,138 @@
+{
+ "id": 674193,
+ "doc_nom": null,
+ "doc_dat": null,
+ "vh_nom": "6-1278/26",
+ "vh_dat": "2026-03-03T14:27:39.903Z",
+ "vh_nom_upr": null,
+ "vh_dat_upr": null,
+ "ish_nom": null,
+ "ish_dat": null,
+ "ish_organ": "Акимбаева Гульнара Орозбековна",
+ "ish_sp_organ": 25,
+ "ish_sp_podraz": 6,
+ "sp_podraz": 6,
+ "soderjanie": "О проекте Закона «О внесении изменения в Трудовой кодекс Кыргызской Республики»",
+ "sp_viddoc": 0,
+ "sp_tipdoc": 6,
+ "dat_isp": null,
+ "dat_fakt": "2026-11-06T00:00:00.000Z",
+ "sp_region": null,
+ "adres": null,
+ "tel": null,
+ "sp_vidvopr": null,
+ "sp_seclevel": null,
+ "spSotr": 0,
+ "adresat": null,
+ "svyazNom": null,
+ "kollist": "16",
+ "zpNameKyr": "«Кыргыз Республикасынын Эмгек кодексине өзгөртүү киргизүү жөнүндө» Мыйзамдын долбоору",
+ "zpNameRus": "О проекте Закона «О внесении изменения в Трудовой кодекс Кыргызской Республики»",
+ "zpInitiatorID": 2,
+ "zpInitiatorInfoKyr": "Акимбаева Г.О., Баатырова Г.М., Рысбаев Р.Р., Масабиров Т.А.",
+ "zpInitiatorInfoRus": "Акимбаева Г.О., Баатырова Г.М., Рысбаев Р.Р., Масабиров Т.А.",
+ "zpIsPublished": true,
+ "zpRepresentativeKyr": null,
+ "zpRepresentativeRus": null,
+ "resol": null,
+ "ust": null,
+ "usrrec": "20120313",
+ "datrec": "2026-11-12T14:27:39.903Z",
+ "spZakr": null,
+ "id_drafts": null,
+ "zpLastPassingID": null,
+ "iscontrol": false,
+ "pozitive": null,
+ "stages": [
+  {
+   "id": 30972,
+   "projectid": 674193,
+   "stageid": 1,
+   "deliverydate": "2026-03-03T14:27:39.997Z",
+   "conclusiondate": "2026-03-03T14:27:39.997Z",
+   "conclusionresultid": 10,
+   "datrec": "2026-03-03T00:00:00.000Z"
+  },
+  {
+   "id": 31548,
+   "projectid": 674193,
+   "stageid": 2,
+   "deliverydate": "2026-03-03T00:00:00.000Z",
+   "conclusiondate": "2026-06-01T00:00:00.000Z",
+   "conclusionresultid": 7,
+   "datrec": "2026-06-01T00:00:00.000Z"
+  },
+  {
+   "id": 31549,
+   "projectid": 674193,
+   "stageid": 3,
+   "deliverydate": "2026-06-03T00:00:00.000Z",
+   "conclusiondate": "2026-06-03T00:00:00.000Z",
+   "conclusionresultid": 2,
+   "datrec": "2026-06-03T00:00:00.000Z"
+  },
+  {
+   "id": 31692,
+   "projectid": 674193,
+   "stageid": 2,
+   "deliverydate": "2026-06-03T00:00:00.000Z",
+   "conclusiondate": "2026-06-15T00:00:00.000Z",
+   "conclusionresultid": 7,
+   "datrec": "2026-06-16T00:00:00.000Z"
+  },
+  {
+   "id": 31772,
+   "projectid": 674193,
+   "stageid": 3,
+   "deliverydate": "2026-06-25T00:00:00.000Z",
+   "conclusiondate": "2026-06-25T00:00:00.000Z",
+   "conclusionresultid": 3,
+   "datrec": "2026-06-25T00:00:00.000Z"
+  },
+  {
+   "id": 31949,
+   "projectid": 674193,
+   "stageid": 2,
+   "deliverydate": "2026-06-25T00:00:00.000Z",
+   "conclusiondate": "2026-09-28T00:00:00.000Z",
+   "conclusionresultid": 7,
+   "datrec": "2026-09-29T00:00:00.000Z"
+  },
+  {
+   "id": 31977,
+   "projectid": 674193,
+   "stageid": 3,
+   "deliverydate": "2026-10-15T00:00:00.000Z",
+   "conclusiondate": "2026-10-15T00:00:00.000Z",
+   "conclusionresultid": 13,
+   "datrec": "2026-10-15T00:00:00.000Z"
+  },
+  {
+   "id": 32107,
+   "projectid": 674193,
+   "stageid": 4,
+   "deliverydate": "2026-10-23T00:00:00.000Z",
+   "conclusiondate": "2026-11-06T00:00:00.000Z",
+   "conclusionresultid": 11,
+   "datrec": "2026-11-12T00:00:00.000Z"
+  }
+ ],
+ "projectDoc": {
+  "file_size": 16717,
+  "id": 739063,
+  "sp_docum": 674193,
+  "parentid": 746905,
+  "FileNameKG": "Законопроект на государственном языке.docx",
+  "FileNameRU": "Законопроект на официальном языке.docx",
+  "ExtentionRU": "docx",
+  "ExtentionKG": "docx"
+ },
+ "accompdDocs": [
+  {
+   "id": 165198,
+   "file_name": ".pdf",
+   "file_ext": "pdf",
+   "file_size": 208809
+  }
+ ]
+}
