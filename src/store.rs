@@ -221,7 +221,9 @@ impl Store {
 /// Дата из названия редакции: "14.11.2025 № 257" -> 2025-11-14.
 fn edition_date(e: &Edition) -> Result<NaiveDate> {
     let text = e.name_rus.split_whitespace().next().unwrap_or_default();
-    NaiveDate::parse_from_str(text, "%d.%m.%Y")
+    // Разделители бывают любыми: "05/01/2006", "02,08,2018".
+    let text = text.replace(|c: char| !c.is_ascii_digit(), ".");
+    NaiveDate::parse_from_str(&text, "%d.%m.%Y")
         .with_context(|| format!("редакция {}: нет даты в названии {:?}", e.id, e.name_rus))
 }
 
@@ -322,5 +324,14 @@ mod tests {
             assert_eq!(edition_date(&edition(name)).unwrap().to_string(), want);
         }
         assert!(edition_date(&edition("без даты")).is_err());
+    }
+
+    #[test]
+    fn reads_edition_dates() {
+        for name in ["05.01.2006", "05/01/2006", "05,01,2006 № 1"] {
+            let json = format!(r#"{{"id": 1, "editionCode": 10, "nameRus": "{name}"}}"#);
+            let edition: Edition = serde_json::from_str(&json).unwrap();
+            assert_eq!(edition_date(&edition).unwrap().to_string(), "2006-01-05");
+        }
     }
 }
