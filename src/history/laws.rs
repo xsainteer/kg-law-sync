@@ -5,7 +5,33 @@ use std::collections::BTreeSet;
 use anyhow::{Result, bail};
 
 use super::{ActHistory, EditionData, RelatedAct};
+use crate::convert::README;
 use crate::law::{Law, find_laws};
+
+/// У отменённого кодекса последняя редакция бывает помечена датой отменившего закона, хотя
+/// тот старше прежних правок. Меняется в ней только баннер «УТРАТИЛ СИЛУ».
+pub fn drop_status_edition(act: &mut ActHistory) {
+    if let [.., prev, last] = &act.editions[..]
+        && last.date < prev.date
+    {
+        let articles = |e: &EditionData| {
+            let mut files = e.text.files.clone();
+            files.remove(README);
+            files
+        };
+        if articles(prev) == articles(last) {
+            act.editions.pop();
+        }
+    }
+}
+
+/// Закон из баннера «УТРАТИЛ СИЛУ в соответствии с Законом КР ...».
+pub fn repealed_by(act: &ActHistory) -> Option<Law> {
+    let notices = act.editions.last()?.text.notices.values().flatten();
+    notices
+        .filter(|notice| notice.to_lowercase().starts_with("утра"))
+        .find_map(|notice| find_laws(notice).first().copied())
+}
 
 /// Закон, которым создана каждая редакция: он есть в её пометках, но не было в прежних.
 pub fn edition_laws(act: &ActHistory, warnings: &mut Vec<String>) -> Result<Vec<Law>> {
@@ -51,7 +77,23 @@ pub fn edition_laws(act: &ActHistory, warnings: &mut Vec<String>) -> Result<Vec<
                 }
                 *mentioned.first().expect("длина проверена")
             }
-            (None, 0) => bail!("{where_}: в пометках нет изменяющего закона за эту дату"),
+            // Если закон не тронул русский текст, остаётся список связанных актов.
+            (None, 0) => {
+                let names = act.references.iter().map(|r| &r.name);
+                let found: BTreeSet<Law> = names
+                    .filter(|name| name.starts_with("Закон"))
+                    .filter_map(|name| find_laws(name).first().copied())
+                    .filter(|law| law.date == date && !laws.contains(law))
+                    .collect();
+                let Some(law) = found.first() else {
+                    bail!("{where_}: в пометках нет изменяющего закона за эту дату");
+                };
+                warnings.push(format!(
+                    "{where_}: закона нет в пометках, из связанных актов взят {law} (всего {})",
+                    found.len()
+                ));
+                *law
+            }
         };
         if laws.last().is_some_and(|prev| *prev >= law) {
             bail!("{where_}: закон {law} не позже закона предыдущей редакции");

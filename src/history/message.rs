@@ -43,17 +43,17 @@ pub fn law_message(
         paragraphs.push(related.name.trim().to_string());
     }
     for (old, successor) in replaced {
-        let old = &acts[*old];
-        let law = Law {
-            date: old.editions[0].date,
-            number: old.number,
-        };
-        let mut text = format!("Заменяет прежний кодекс {law}");
-        if let Some(repeal) = successor.repealed_by {
-            text.push_str(&format!(", утративший силу по Закону КР {repeal}"));
-        }
-        let tag = version_tag(old);
-        paragraphs.push(format!("{text}.\nЕго последняя версия — тег {tag}."));
+        paragraphs.push(if successor.in_branch {
+            format!(
+                "Ещё не вступил в силу, поэтому лежит в ветке {}.\n\
+                 До {} действует прежний кодекс {}.",
+                version_tag(&acts[successor.act]),
+                successor.date.format("%d.%m.%Y"),
+                base_law(&acts[*old])
+            )
+        } else {
+            replacement(&acts[*old], successor)
+        });
     }
     for step in editions {
         let act = &acts[step.act];
@@ -85,7 +85,9 @@ pub fn law_message(
             related.document_code
         ));
     }
-    let terms: BTreeSet<String> = pending.iter().map(|p| p.in_force.to_string()).collect();
+    let mut terms: BTreeSet<String> = pending.iter().map(|p| p.in_force.to_string()).collect();
+    let merges = replaced.iter().filter(|(_, s)| s.in_branch);
+    terms.extend(merges.map(|(_, s)| s.date.to_string()));
     trailers.extend(terms.into_iter().map(|t| format!("In-force: {t}")));
     for step in editions {
         let act = &acts[step.act];
@@ -96,6 +98,37 @@ pub fn law_message(
     }
     paragraphs.push(trailers.join("\n"));
     paragraphs.join("\n\n") + "\n"
+}
+
+/// Закон, которым принят сам кодекс.
+fn base_law(act: &ActHistory) -> Law {
+    Law {
+        date: act.editions[0].date,
+        number: act.number,
+    }
+}
+
+fn replacement(old: &ActHistory, successor: &Successor) -> String {
+    let mut text = format!("Заменяет прежний кодекс {}", base_law(old));
+    if let Some(repeal) = successor.repealed_by {
+        text.push_str(&format!(", утративший силу по Закону КР {repeal}"));
+    }
+    let tag = version_tag(old);
+    format!("{text}.\nЕго последняя версия — тег {tag}.")
+}
+
+/// Новый кодекс вступил в силу: его ветка вливается в `main`.
+pub fn merge_message(acts: &[ActHistory], old: usize, successor: &Successor) -> String {
+    let new = &acts[successor.act];
+    format!(
+        "Вступил в силу Кодекс КР {}: {}\n\n\
+         Слияние ветки {}.\n\n{}\n\nIn-force: {}\n",
+        base_law(new),
+        short_title(new),
+        version_tag(new),
+        replacement(&acts[old], successor),
+        successor.date
+    )
 }
 
 pub fn release_message(law: Law, date: NaiveDate, released: &[Pending]) -> String {

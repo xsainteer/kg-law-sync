@@ -7,14 +7,15 @@ use anyhow::{Context, Result};
 use git2::build::CheckoutBuilder;
 use git2::{FileMode, Oid, Repository, RepositoryInitOptions, Signature, Time};
 
-use crate::history::{Commit, Person};
+use crate::history::{History, Person};
 
 const TAGS: &str = "refs/tags/";
-const BRANCH: &str = "refs/heads/main";
+const BRANCHES: &str = "refs/heads/";
+const MAIN: &str = "refs/heads/main";
 /// Бишкек, UTC+6, в минутах.
 const OFFSET: i32 = 6 * 60;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Dir {
     files: BTreeMap<String, Oid>,
     dirs: BTreeMap<String, Dir>,
@@ -22,9 +23,7 @@ struct Dir {
 
 /// Строит историю с нуля и переставляет на неё `main`. Одинаковые данные дают те же самые
 /// хэши коммитов, поэтому повторный запуск без изменений ничего не меняет.
-///
-/// `tags` — имя тега -> номер коммита в `commits`.
-pub fn write(path: &Path, commits: &[Commit], tags: &BTreeMap<String, usize>) -> Result<Oid> {
+pub fn write(path: &Path, history: &History) -> Result<Oid> {
     let repo = if path.join(".git").exists() {
         Repository::open(path)
     } else {
@@ -32,12 +31,13 @@ pub fn write(path: &Path, commits: &[Commit], tags: &BTreeMap<String, usize>) ->
     }
     .with_context(|| format!("не открыл репозиторий {}", path.display()))?;
 
-    let mut root = Dir::default();
-    let mut head: Option<Oid> = None;
-    let mut written = Vec::with_capacity(commits.len());
+    // Коммит меняет то, что было в первом родителе, поэтому содержимое помним по коммитам.
+    let mut written: Vec<(Oid, Dir)> = Vec::with_capacity(history.commits.len());
     // Большинство статей от коммита к коммиту не меняется; второй раз их не записываем.
     let mut blobs: HashMap<&str, Oid> = HashMap::new();
-    for commit in commits {
+    for commit in &history.commits {
+        let first = commit.parents.first();
+        let mut root = first.map_or_else(Dir::default, |p| written[*p].1.clone());
         for (dir_path, files) in &commit.dirs {
             let mut dir = &mut root;
             for part in dir_path.split('/').filter(|p| !p.is_empty()) {
@@ -54,29 +54,35 @@ pub fn write(path: &Path, commits: &[Commit], tags: &BTreeMap<String, usize>) ->
             }
         }
         let tree = repo.find_tree(write_tree(&repo, &root)?)?;
-        let parent = head.map(|oid| repo.find_commit(oid)).transpose()?;
+        let parents = commit
+            .parents
+            .iter()
+            .map(|p| repo.find_commit(written[*p].0));
+        let parents = parents.collect::<Result<Vec<_>, _>>()?;
         let time = Time::new(
             commit.when.and_utc().timestamp() - i64::from(OFFSET) * 60,
             OFFSET,
         );
-        head = Some(repo.commit(
+        let oid = repo.commit(
             None,
             &signature(&commit.author, &time)?,
             &signature(&commit.committer, &time)?,
             &commit.message,
             &tree,
-            &parent.iter().collect::<Vec<_>>(),
-        )?);
-        written.extend(head);
+            &parents.iter().collect::<Vec<_>>(),
+        )?;
+        written.push((oid, root));
     }
 
-    let head = head.context("история пуста")?;
-    repo.reference(BRANCH, head, true, "kg-law-sync build")?;
-    for (name, commit) in tags {
-        let name = format!("{TAGS}{name}");
-        repo.reference(&name, written[*commit], true, "kg-law-sync build")?;
+    let head = written[history.main].0;
+    repo.reference(MAIN, head, true, "kg-law-sync build")?;
+    for (prefix, names) in [(TAGS, &history.tags), (BRANCHES, &history.branches)] {
+        for (name, commit) in names {
+            let name = format!("{prefix}{name}");
+            repo.reference(&name, written[*commit].0, true, "kg-law-sync build")?;
+        }
     }
-    repo.set_head(BRANCH)?;
+    repo.set_head(MAIN)?;
     repo.checkout_head(Some(CheckoutBuilder::new().force()))?;
     Ok(head)
 }
@@ -99,8 +105,9 @@ fn write_tree(repo: &Repository, dir: &Dir) -> Result<Oid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::Commit;
 
-    fn commit(when: &str, text: &str) -> Commit {
+    fn commit(when: &str, text: &str, parents: &[usize]) -> Commit {
         let person = |name: &str| Person {
             name: name.into(),
             email: "a@laws.invalid".into(),
@@ -110,6 +117,7 @@ mod tests {
             author: person("Жогорку Кенеш"),
             committer: person("Президент"),
             message: "Закон\n".into(),
+            parents: parents.to_vec(),
             dirs: BTreeMap::from([(
                 "kg/a".to_string(),
                 BTreeMap::from([("1.md".to_string(), text.to_string())]),
@@ -120,13 +128,18 @@ mod tests {
     #[test]
     fn writes_reproducible_history() {
         let dir = tempfile::tempdir().unwrap();
-        let commits = [
-            commit("2025-01-10T12:00:00", "старый"),
-            commit("2025-03-01T12:00:00", "новый"),
-        ];
-        let tags = BTreeMap::from([("a-2025".to_string(), 0)]);
-        let head = write(dir.path(), &commits, &tags).unwrap();
-        assert_eq!(write(dir.path(), &commits, &tags).unwrap(), head);
+        let mut history = History {
+            commits: vec![
+                commit("2025-01-10T12:00:00", "старый", &[]),
+                commit("2025-03-01T12:00:00", "новый", &[0]),
+            ],
+            tags: BTreeMap::from([("a-2025".to_string(), 0)]),
+            main: 1,
+            branches: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        let head = write(dir.path(), &history).unwrap();
+        assert_eq!(write(dir.path(), &history).unwrap(), head);
 
         let repo = Repository::open(dir.path()).unwrap();
         let last = repo.head().unwrap().peel_to_commit().unwrap();
@@ -142,5 +155,18 @@ mod tests {
             std::fs::read_to_string(dir.path().join("kg/a/1.md")).unwrap(),
             "новый"
         );
+
+        // Ветка от первого коммита и слияние.
+        let side = commit("2025-02-01T12:00:00", "ветка", &[0]);
+        let merge = commit("2025-04-01T12:00:00", "ветка", &[1, 2]);
+        history.commits.extend([side, merge]);
+        history.branches.insert("b".into(), 2);
+        history.main = 3;
+        write(dir.path(), &history).unwrap();
+        let merge = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(merge.parent_id(0).unwrap(), head);
+        let branch = repo.refname_to_id("refs/heads/b").unwrap();
+        assert_eq!(merge.parent_id(1).unwrap(), branch);
+        assert_eq!(merge.tree_id(), repo.find_commit(branch).unwrap().tree_id());
     }
 }

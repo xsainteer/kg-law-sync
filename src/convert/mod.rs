@@ -137,7 +137,8 @@ enum Place {
 
 pub fn convert(source: &str) -> Result<Converted> {
     let parsed = html::parse(source);
-    let mut blocks = split_glued_headings(merge_broken_remarks(parsed.blocks));
+    let mut blocks =
+        split_glued_headings(split_note_and_comment(merge_broken_remarks(parsed.blocks)));
     drop_source_toc(&mut blocks);
     let mut act = split(blocks)?;
     // Одна картинка — герб в шапке. Остальные были бы частью текста.
@@ -175,14 +176,23 @@ fn check_chapters(act: &mut Act) {
     }
 }
 
-/// «Глава 12 Трудовой распорядок Статья 144. Уставы» одним заголовком.
+/// «Глава 12 Трудовой распорядок Статья 144. Уставы» или «РАЗДЕЛ II ПРЕСТУПЛЕНИЕ Глава 3 ...»
+/// одним заголовком.
 fn split_glued_headings(blocks: Vec<Block>) -> Vec<Block> {
     static GLUED: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(Глава\s+\d.*?)\s+(Статья\s+\d+\S*\.\s.*)$").unwrap());
+    static SECTION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(РАЗДЕЛ\s+[IVXLC]+\s.*?)\s+(Глава\s+\d.*)$").unwrap());
+    let blocks = split_blocks(blocks, &SECTION, |block| block.bold);
+    split_blocks(blocks, &GLUED, |block| block.bold)
+}
+
+/// Делит абзац на две группы регулярного выражения.
+fn split_blocks(blocks: Vec<Block>, glued: &Regex, when: fn(&Block) -> bool) -> Vec<Block> {
     let mut out = Vec::with_capacity(blocks.len());
     for block in blocks {
-        match GLUED.captures(block.text()) {
-            Some(caps) if block.bold => {
+        match glued.captures(block.text()) {
+            Some(caps) if when(&block) => {
                 for part in [&caps[1], &caps[2]] {
                     out.push(Block {
                         content: Content::Text(part.to_string()),
@@ -199,22 +209,33 @@ fn split_glued_headings(blocks: Vec<Block>) -> Vec<Block> {
 /// Отрезает пометку «(В редакции Закона ...)», стоящую в конце абзаца после текста нормы.
 fn cut_trailing_note(block: &mut Block) -> Option<String> {
     static TRAILING: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)\s+(\(в редакции закон[^)]*\)\.?)$").unwrap());
+        LazyLock::new(|| Regex::new(r"(?i)\s*(\(в редакции закон[^)]*\)\s*\.?)$").unwrap());
     let Content::Text(text) = &mut block.content else {
         return None;
     };
     let caps = TRAILING.captures(text)?;
     let note = caps[1].to_string();
     let start = caps.get(0)?.start();
+    if start == 0 {
+        return None;
+    }
     text.truncate(start);
     Some(note)
+}
+
+/// «(В редакции Закона ...) См. комментарий к статье 196» одним абзацем.
+fn split_note_and_comment(blocks: Vec<Block>) -> Vec<Block> {
+    static GLUED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(\(В редакции Закон[^)]*\))\s*(См\. комментарий.*)$").unwrap()
+    });
+    split_blocks(blocks, &GLUED, |_| true)
 }
 
 /// В старых редакциях перед текстом стоит оглавление. Его первый раздел встречается до первой
 /// статьи дважды; такое оглавление не нужно, README строит своё.
 fn drop_source_toc(blocks: &mut Vec<Block>) {
     static FIRST_SECTION: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^раздел i(\W|$)").unwrap());
+        LazyLock::new(|| Regex::new(r"(?i)^(общая часть )?раздел i(\W|$)").unwrap());
     let first_article = blocks
         .iter()
         .position(|b| article_heading(b.text()).is_some())
@@ -222,7 +243,12 @@ fn drop_source_toc(blocks: &mut Vec<Block>) {
     let sections: Vec<usize> = (0..first_article)
         .filter(|&i| FIRST_SECTION.is_match(blocks[i].text()))
         .collect();
-    if let [toc, body] = sections[..] {
+    if let [toc, mut body] = sections[..] {
+        // В оглавлении «ОБЩАЯ ЧАСТЬ РАЗДЕЛ I» одним абзацем, в тексте — двумя.
+        if blocks[body - 1].text() == "ОБЩАЯ ЧАСТЬ" && blocks[toc].text().starts_with("ОБЩАЯ")
+        {
+            body -= 1;
+        }
         blocks.drain(toc..body);
     }
 }
@@ -251,9 +277,10 @@ fn split(blocks: Vec<Block>) -> Result<Act> {
         }
         // «См.:» и сами ссылки — соседние абзацы курсивом.
         let remark = remark_kind(text);
-        in_reference = block.italic
-            && remark.is_none()
-            && (is_reference(text) || (in_reference && !is_kyrgyz_only_change(text)));
+        in_reference = is_court_practice(text)
+            || (block.italic
+                && remark.is_none()
+                && (is_reference(text) || (in_reference && !is_kyrgyz_only_change(text))));
         if in_reference {
             act.references
                 .entry(file)
@@ -263,6 +290,10 @@ fn split(blocks: Vec<Block>) -> Result<Act> {
         }
         match remark {
             Some(Remark::Amendment) => {
+                act.notes.entry(file).or_default().push(text.to_string());
+                continue;
+            }
+            _ if place == Place::Preamble && is_law_list(text) => {
                 act.notes.entry(file).or_default().push(text.to_string());
                 continue;
             }
@@ -282,6 +313,12 @@ fn split(blocks: Vec<Block>) -> Result<Act> {
         }
         if matches!(place, Place::Preamble | Place::Heading | Place::Article) {
             if let Some(level) = heading_level(&block) {
+                // «Глава 4» бывает набрана дважды подряд.
+                if let Some(TocItem::Heading(_, title)) = act.toc.last()
+                    && title == text
+                {
+                    continue;
+                }
                 act.toc.push(TocItem::Heading(level, text.to_string()));
                 place = Place::Heading;
                 continue;
@@ -387,7 +424,10 @@ fn is_notice(text: &str) -> bool {
 /// Баннер над названием акта без слова «Внимание!».
 fn is_bare_notice(text: &str) -> bool {
     static NOTICE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^(изменения, внесенные закон.* вступают в силу|утратил силу)").unwrap()
+        Regex::new(
+            r"(?i)^(изменения, внесенные закон.* вступают в силу|утратил силу|утрачивает силу)",
+        )
+        .unwrap()
     });
     NOTICE.is_match(text)
 }
@@ -411,6 +451,25 @@ fn is_reference(text: &str) -> bool {
         || text.starts_with("решение Конституционной палаты")
 }
 
+/// Хвост пометки в шапке, где скобку закрыли раньше времени: «15 декабря 2004 года № 191, от
+/// 5 августа 2005 года №122,».
+fn is_law_list(text: &str) -> bool {
+    static LIST: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\d{1,2} [а-я]+ \d{4}( года)?\s*(№|N)\s*\d").unwrap());
+    LIST.is_match(text)
+}
+
+/// «О судебной практике по делам о ... см. также Постановление Пленума Верховного суда КР ...».
+fn is_court_practice(text: &str) -> bool {
+    static PRACTICE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^Об?\s.*см\. также (Постановление|Положение)|^См\. (комментарий к|также Закон)",
+        )
+        .unwrap()
+    });
+    PRACTICE.is_match(text)
+}
+
 /// «Законом КР от ... внесены изменения в статью 7, изложенную на государственном языке».
 /// Остаётся в тексте: объясняет, почему русский текст не изменился.
 fn is_kyrgyz_only_change(text: &str) -> bool {
@@ -428,7 +487,7 @@ fn remark_kind(text: &str) -> Option<Remark> {
         LazyLock::new(|| Regex::new(r"(?i)\(([^()]*\s)?(утрати|исключен).*закон").unwrap());
     static AMENDMENT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?ix)^\(.*(в\ редакции|введен[аоы]?|дополнен[аоы]?)\s.*закон.*\)\.?$
+            r"(?ix)^\(.*(в\ редакции|введен[аоы]?|дополнен[аоы]?)\s.*закон.*\)[.,]?$
             |^\(в\ редакции\ закон[^)]*$",
         )
         .unwrap()
@@ -465,6 +524,9 @@ fn heading_level(block: &Block) -> Option<Level> {
     static NUMBERED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^(глава|раздел|подраздел)\s+[\dIVXLC]+\.?(\s|$)").unwrap()
     });
+    if matches!(block.text(), "ОБЩАЯ ЧАСТЬ" | "ОСОБЕННАЯ ЧАСТЬ") {
+        return Some(Level::Part);
+    }
     if !block.centered && !(block.bold && NUMBERED.is_match(block.text())) {
         return None;
     }
@@ -486,7 +548,11 @@ fn article_heading(text: &str) -> Option<(ArticleNumber, String)> {
     static HEADING: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^Статья\s*(\d+)\s?(?:-(\d+)|([⁰¹²³⁴⁵⁶⁷⁸⁹]+))?\s*\.\s*(.*)$").unwrap()
     });
-    let caps = HEADING.captures(text)?;
+    static DOT_BEFORE_SUB: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(Статья\s*\d+)\.-(\d+)\.?\s").unwrap());
+    // «"Статья 246. ...»: кавычка осталась от текста изменяющего закона. «Статья 204.-2 ...».
+    let text = DOT_BEFORE_SUB.replace(text.trim_start_matches(['"', '«']), "$1-$2. ");
+    let caps = HEADING.captures(&text)?;
     let sub = match (caps.get(2), caps.get(3)) {
         (Some(sub), _) => Some(sub.as_str().parse().ok()?),
         (_, Some(sub)) => Some(html::parse_superscript(sub.as_str())?),

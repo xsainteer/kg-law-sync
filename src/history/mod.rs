@@ -4,6 +4,9 @@
 //! Один изменяющий закон — один коммит, даже если он меняет несколько актов. Дата коммита —
 //! дата закона (подписание). Изменённые статьи, чей закон ещё не вступил в силу, получают
 //! шапку `pending`; в день вступления её убирает отдельный технический коммит.
+//!
+//! Новый кодекс заменяет прежний одним коммитом. Если прежний продолжали менять и после
+//! подписания нового, новый лежит в своей ветке и вливается в `main`, когда вступит в силу.
 
 mod in_force;
 mod laws;
@@ -12,15 +15,15 @@ mod names;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 
 use crate::cleanup::clean;
 use crate::convert::{Converted, README};
 use crate::law::Law;
-use in_force::{InForce, Pending, in_force, released_on};
-use laws::edition_laws;
-use message::{law_message, release_message};
+use in_force::{InForce, Pending, code_in_force, in_force, released_on};
+use laws::{drop_status_edition, edition_laws, repealed_by};
+use message::{law_message, merge_message, release_message};
 use names::{PARLIAMENT, act_dir, body, president, robot, version_tag};
 
 #[derive(Clone)]
@@ -68,6 +71,8 @@ pub struct Commit {
     pub author: Person,
     pub committer: Person,
     pub message: String,
+    /// Номера родительских коммитов; у слияния их два, первый — `main`.
+    pub parents: Vec<usize>,
     /// Полное новое содержимое изменившихся папок: путь папки -> имя файла -> текст.
     pub dirs: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -76,6 +81,10 @@ pub struct History {
     pub commits: Vec<Commit>,
     /// Последняя версия заменённого кодекса: имя тега -> номер коммита.
     pub tags: BTreeMap<String, usize>,
+    /// Последний коммит `main`.
+    pub main: usize,
+    /// Подписанные кодексы, которые ещё не вступили в силу: имя ветки -> номер коммита.
+    pub branches: BTreeMap<String, usize>,
     pub warnings: Vec<String>,
 }
 
@@ -97,14 +106,18 @@ impl EditionRef {
 enum Event {
     /// Идёт раньше законов того же дня: в силу вступают с начала суток.
     Release(Law),
+    /// Новый кодекс вступил в силу, его ветка вливается в `main`.
+    Merge(usize),
     Law(Law),
 }
 
 /// Новый кодекс, занявший папку прежнего.
 struct Successor {
     act: usize,
-    /// Дата нового кодекса: с неё прежнего нет.
+    /// С этого дня прежнего кодекса нет.
     date: NaiveDate,
+    /// До этого дня новый кодекс лежит в ветке.
+    in_branch: bool,
     /// Закон, отменивший прежний кодекс, если у того есть такая редакция.
     repealed_by: Option<Law>,
 }
@@ -130,15 +143,21 @@ pub fn build(acts: &[ActHistory], today: NaiveDate) -> Result<History> {
 
     let mut writer = Writer::new(&plan, schedule.pending);
     if let Some((date, _)) = schedule.events.first() {
-        writer.commits.push(readme_commit(*date));
+        writer.push(None, readme_commit(*date));
     }
     for (date, event) in schedule.events {
         match event {
             Event::Law(law) => writer.law(law),
             Event::Release(law) => writer.release(law, date),
+            Event::Merge(act) => writer.merge(act, date),
         }
     }
+    let branches = writer.branches.iter();
     Ok(History {
+        branches: branches
+            .map(|(act, tip)| (version_tag(&plan.acts[*act]), *tip))
+            .collect(),
+        main: writer.main.context("история пуста")?,
         commits: writer.commits,
         tags: writer.tags,
         warnings,
@@ -150,6 +169,7 @@ fn plan(mut acts: Vec<ActHistory>, warnings: &mut Vec<String>) -> Result<Plan> {
     let mut steps: BTreeMap<Law, Vec<EditionRef>> = BTreeMap::new();
     let mut successors = Vec::with_capacity(acts.len());
     for a in 0..acts.len() {
+        drop_status_edition(&mut acts[a]);
         let mut laws = edition_laws(&acts[a], warnings)?;
         let mut texts: Vec<&mut Converted> =
             acts[a].editions.iter_mut().map(|e| &mut e.text).collect();
@@ -157,9 +177,19 @@ fn plan(mut acts: Vec<ActHistory>, warnings: &mut Vec<String>) -> Result<Plan> {
 
         let mut successor = find_successor(&acts, a);
         if let Some(successor) = &mut successor {
-            let end = laws.partition_point(|law| law.date < successor.date);
+            let mut end = laws.partition_point(|law| law.date < successor.date);
             successor.repealed_by = laws.get(end).copied();
-            if (end..laws.len()).any(|e| !changes(&acts[a], e).all().is_empty()) {
+            let changed_since =
+                |end: usize| (end..laws.len()).any(|e| !changes(&acts[a], e).all().is_empty());
+            if changed_since(end)
+                && let Some(date) = code_in_force(&acts[successor.act])
+            {
+                successor.in_branch = true;
+                successor.date = date;
+                successor.repealed_by = repealed_by(&acts[a]);
+                end = laws.partition_point(|law| law.date < date);
+            }
+            if changed_since(end) {
                 warnings.push(format!(
                     "{}: отброшены изменения, сделанные после замены кодекса",
                     acts[a].code
@@ -185,6 +215,11 @@ fn plan(mut acts: Vec<ActHistory>, warnings: &mut Vec<String>) -> Result<Plan> {
 fn schedule(plan: &Plan, today: NaiveDate, warnings: &mut Vec<String>) -> Schedule {
     let mut events = BTreeSet::new();
     let mut pending: BTreeMap<Law, Vec<Pending>> = BTreeMap::new();
+    for successor in plan.successors.iter().flatten() {
+        if successor.in_branch && successor.date <= today {
+            events.insert((successor.date, Event::Merge(successor.act)));
+        }
+    }
     for (law, editions) in &plan.steps {
         events.insert((law.date, Event::Law(*law)));
         for step in editions {
@@ -223,6 +258,9 @@ struct Writer<'a> {
     /// Последняя записанная редакция каждого акта.
     current: Vec<Option<EditionRef>>,
     commits: Vec<Commit>,
+    main: Option<usize>,
+    /// Акт -> последний коммит его ветки.
+    branches: BTreeMap<usize, usize>,
     tags: BTreeMap<String, usize>,
 }
 
@@ -234,55 +272,137 @@ impl<'a> Writer<'a> {
             active: Vec::new(),
             current: vec![None; plan.acts.len()],
             commits: Vec::new(),
+            main: None,
+            branches: BTreeMap::new(),
             tags: BTreeMap::new(),
         }
     }
 
+    /// Дописывает коммит в ветку кодекса или в `main`.
+    fn push(&mut self, branch: Option<usize>, mut commit: Commit) {
+        let index = self.commits.len();
+        let tip = match branch {
+            Some(act) => self.branches.insert(act, index).or(self.main),
+            None => self.main.replace(index),
+        };
+        commit.parents.splice(0..0, tip);
+        self.commits.push(commit);
+    }
+
+    /// Прежний кодекс, который акт заменит, когда вступит в силу.
+    fn predecessor(&self, act: usize) -> Option<(usize, &'a Successor)> {
+        let successors = self.plan.successors.iter().enumerate();
+        successors
+            .filter_map(|(old, s)| Some((old, s.as_ref()?)))
+            .find(|(_, s)| s.act == act)
+    }
+
+    /// Ветка, в которой акт лежит на эту дату.
+    fn branch(&self, act: usize, date: NaiveDate) -> Option<usize> {
+        self.predecessor(act)
+            .filter(|(_, s)| s.in_branch && date < s.date)
+            .map(|_| act)
+    }
+
+    /// Закон, меняющий и действующий кодекс, и кодекс в ветке, даёт по коммиту в каждую.
     fn law(&mut self, law: Law) {
+        let mut by_branch: BTreeMap<Option<usize>, Vec<EditionRef>> = BTreeMap::new();
+        for step in &self.plan.steps[&law] {
+            let branch = self.branch(step.act, law.date);
+            by_branch.entry(branch).or_default().push(*step);
+        }
+        let mut pending = self.upcoming.remove(&law).unwrap_or_default();
+        for (branch, editions) in by_branch {
+            let here = |p: &mut Pending| editions.iter().any(|step| step.act == p.act);
+            let pending = pending.extract_if(.., here).collect();
+            self.law_in(branch, law, &editions, pending);
+        }
+    }
+
+    fn law_in(
+        &mut self,
+        branch: Option<usize>,
+        law: Law,
+        editions: &[EditionRef],
+        pending: Vec<Pending>,
+    ) {
         let acts = &self.plan.acts;
-        let editions = &self.plan.steps[&law];
         for step in editions {
             self.current[step.act] = Some(*step);
         }
         let base = editions.iter().find(|step| step.is_base());
-        let replaced: Vec<(usize, &Successor)> = self
-            .plan
-            .successors
+        let replaced: Vec<(usize, &Successor)> = editions
             .iter()
-            .enumerate()
-            .filter_map(|(old, s)| Some((old, s.as_ref()?)))
-            .filter(|(_, s)| editions.iter().any(|e| e.is_base() && e.act == s.act))
+            .filter(|step| step.is_base())
+            .filter_map(|step| self.predecessor(step.act))
             .collect();
-        for (old, _) in &replaced {
-            self.active.retain(|p| p.act != *old);
-            let last = self.commits.len() - 1;
-            self.tags.insert(version_tag(&acts[*old]), last);
+        if branch.is_none() {
+            for (old, _) in &replaced {
+                self.retire(*old);
+            }
         }
-        let pending = self.upcoming.remove(&law).unwrap_or_default();
         let message = law_message(acts, law, editions, &pending, &replaced);
         self.active.extend(pending);
-        self.commits.push(Commit {
+        let commit = Commit {
             when: law.date.and_time(NaiveTime::MIN) + chrono::TimeDelta::hours(12),
             author: body(base.map_or(PARLIAMENT, |step| &acts[step.act].authority)),
             committer: president(),
             message,
+            parents: Vec::new(),
             dirs: editions.iter().map(|step| self.render(*step)).collect(),
-        });
+        };
+        self.push(branch, commit);
+    }
+
+    /// Прежнего кодекса больше нет, на его последнюю версию ставится тег.
+    fn retire(&mut self, old: usize) {
+        self.active.retain(|p| p.act != old);
+        let tag = version_tag(&self.plan.acts[old]);
+        self.tags.extend(self.main.map(|last| (tag, last)));
+    }
+
+    fn merge(&mut self, act: usize, date: NaiveDate) {
+        let (Some((old, successor)), Some(step), Some(tip)) = (
+            self.predecessor(act),
+            self.current[act],
+            self.branches.remove(&act),
+        ) else {
+            return;
+        };
+        self.retire(old);
+        let commit = Commit {
+            when: date.and_time(NaiveTime::MIN),
+            author: robot(),
+            committer: robot(),
+            message: merge_message(&self.plan.acts, old, successor),
+            parents: vec![tip],
+            dirs: BTreeMap::from([self.render(step)]),
+        };
+        self.push(None, commit);
     }
 
     fn release(&mut self, law: Law, date: NaiveDate) {
         let released: Vec<Pending> = self.active.extract_if(.., |p| p.law == law).collect();
-        let dirs = released
-            .iter()
-            .filter_map(|p| Some(self.render(self.current[p.act]?)))
-            .collect();
-        self.commits.push(Commit {
-            when: date.and_time(NaiveTime::MIN),
-            author: robot(),
-            committer: robot(),
-            message: release_message(law, date, &released),
-            dirs,
-        });
+        let mut by_branch: BTreeMap<Option<usize>, Vec<Pending>> = BTreeMap::new();
+        for p in released {
+            let branch = self.branch(p.act, date);
+            by_branch.entry(branch).or_default().push(p);
+        }
+        for (branch, released) in by_branch {
+            let dirs = released
+                .iter()
+                .filter_map(|p| Some(self.render(self.current[p.act]?)))
+                .collect();
+            let commit = Commit {
+                when: date.and_time(NaiveTime::MIN),
+                author: robot(),
+                committer: robot(),
+                message: release_message(law, date, &released),
+                parents: Vec::new(),
+                dirs,
+            };
+            self.push(branch, commit);
+        }
     }
 
     /// Папка акта целиком, с пометками `pending` и ссылкой на источник.
@@ -328,6 +448,7 @@ fn find_successor(acts: &[ActHistory], act: usize) -> Option<Successor> {
         .map(|a| Successor {
             act: a,
             date: adopted(a),
+            in_branch: false,
             repealed_by: None,
         })
 }
@@ -379,6 +500,7 @@ fn readme_commit(date: NaiveDate) -> Commit {
         author: robot(),
         committer: robot(),
         message: "Описание репозитория\n".to_string(),
+        parents: Vec::new(),
         dirs: BTreeMap::from([(
             String::new(),
             BTreeMap::from([(README.to_string(), readme)]),
@@ -545,6 +667,52 @@ mod tests {
             "Заменяет прежний кодекс от 4 августа 2004 года № 106, \
              утративший силу по Закону КР от 10 января 2025 года № 24."
         ));
+    }
+
+    /// Прежний кодекс ещё меняют, когда новый уже подписан: новый ждёт в ветке.
+    #[test]
+    fn merges_signed_code_when_it_takes_effect() {
+        let old = "<p>КОДЕКС<p><b>Статья 1. А</b><p>Старый.";
+        let changed = "<p>УТРАЧИВАЕТ СИЛУ с 1 января 2019 года в соответствии с Законом КР \
+                       от 24 января 2017 года № 10<p>КОДЕКС<p><b>Статья 1. А</b><p>Правка.\
+                       <p>(В редакции Закона КР от 20 февраля 2017 года № 26)";
+        let repealed = changed.replace("УТРАЧИВАЕТ", "УТРАТИЛ");
+        let new = "<p>(Вводится в действие Законом КР от 24 января 2017 года № 10 \
+                   с 1 января 2019 года)<p>КОДЕКС<p><b>Статья 1. В</b><p>Новый.";
+        let editions = [
+            ("1997-10-01", old),
+            ("2017-02-20", changed),
+            // Сайт добавляет в конец редакцию с датой отменившего закона.
+            ("2017-01-24", &repealed),
+        ];
+        let mut acts = [
+            act("3-1", "Уголовный кодекс", 68, &editions),
+            act("3-2", "Уголовный кодекс", 19, &[("2017-02-02", new)]),
+        ];
+        acts[0].name = "Кодекс КР от 1 октября 1997 года № 68 \
+                        \"Уголовный кодекс Кыргызской Республики от 1 октября 1997 года № 68\""
+            .into();
+        let history = build(&acts, day("2025-07-01")).unwrap();
+        assert!(history.warnings.is_empty(), "{:?}", history.warnings);
+        let parents: Vec<&[usize]> = history.commits.iter().map(|c| &c.parents[..]).collect();
+        // Описание, старый кодекс, новый в ветке, правка старого, слияние.
+        let expected: [&[usize]; 5] = [&[], &[0], &[1], &[1], &[3, 2]];
+        assert_eq!(parents, expected);
+        assert_eq!(history.main, 4);
+        assert!(history.branches.is_empty());
+        assert_eq!(history.tags["ugolovnyy-kodeks-1997"], 3);
+        let dir = "kg/kodeksy/ugolovnyy-kodeks";
+        assert_eq!(history.commits[4].dirs[dir], history.commits[2].dirs[dir]);
+        insta::assert_snapshot!(
+            [2, 4]
+                .map(|i| history.commits[i].message.as_str())
+                .join("-----\n")
+        );
+
+        let history = build(&acts, day("2018-12-31")).unwrap();
+        assert_eq!(history.main, 3);
+        assert_eq!(history.branches["ugolovnyy-kodeks-2017"], 2);
+        assert!(history.tags.is_empty());
     }
 
     #[test]

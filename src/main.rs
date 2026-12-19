@@ -208,7 +208,7 @@ async fn build(store: &Store, codes: &[String], out: &Path) -> Result<()> {
     for warning in &history.warnings {
         println!("! {warning}");
     }
-    let head = git::write(out, &history.commits, &history.tags)?;
+    let head = git::write(out, &history)?;
     println!(
         "Коммитов: {}, main: {head}. Репозиторий: {}",
         history.commits.len(),

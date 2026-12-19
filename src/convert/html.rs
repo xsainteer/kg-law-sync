@@ -62,6 +62,8 @@ struct Builder {
     /// centered, bold, italic первого символа текущего абзаца.
     first: Option<(bool, bool, bool)>,
     images: usize,
+    /// Каждый `<p>` — одна строка фиксированной ширины.
+    line_paragraphs: bool,
 }
 
 /// Дефис в конце строки фиксированной ширины, пока неизвестно, перенос это или часть слова.
@@ -71,7 +73,10 @@ pub fn parse(html: &str) -> Parsed {
     // Без doctype парсер работает в quirks mode, где <table> не закрывает <p>,
     // а Word закрывающие </p> не пишет.
     let html = Html::parse_document(&format!("<!DOCTYPE html>{html}"));
-    let mut builder = Builder::default();
+    let mut builder = Builder {
+        line_paragraphs: has_line_paragraphs(&html),
+        ..Builder::default()
+    };
     builder.walk(html.root_element(), Style::default());
     builder.flush();
     resolve_line_hyphens(&mut builder.blocks);
@@ -118,10 +123,13 @@ impl Builder {
                 }
                 // Тексты до 2009 года набраны строками фиксированной ширины, каждая в своём
                 // <pre>. Если у <pre> есть оформление, это обычный абзац.
-                "pre" if el.value().attrs().next().is_none() => {
+                name @ ("pre" | "p")
+                    if (name == "pre" && el.value().attrs().next().is_none())
+                        || (name == "p" && self.line_paragraphs) =>
+                {
                     let mut lines = String::new();
                     raw_text(el, &mut lines);
-                    for line in lines.lines() {
+                    for line in lines.lines().flat_map(split_heading) {
                         self.fixed_width_line(line, style);
                     }
                 }
@@ -153,7 +161,9 @@ impl Builder {
         let indent = line.chars().take_while(|c| c.is_whitespace()).count();
         let continues = !self.text.is_empty()
             && (indent == 0 || indent >= TITLE_INDENT)
-            && !(indent > 0 && HEADING.is_match(text));
+            && !(indent > 0 && HEADING.is_match(text))
+            && !text.starts_with("(В редакции Закон")
+            && !(self.text.starts_with("(В редакции Закон") && self.text.ends_with(')'));
         if !continues {
             self.flush();
             // Пустая строка бывает и посреди предложения.
@@ -277,13 +287,39 @@ fn resolve_line_hyphens(blocks: &mut [Block]) {
     }
 }
 
-/// Текст с исходными пробелами; `<br>` — перевод строки.
+/// Часть текстов 2008–2012 годов — те же строки фиксированной ширины, но каждая в своём `<p>`.
+/// Выдаёт их моноширинный шрифт почти у каждого абзаца.
+fn has_line_paragraphs(html: &Html) -> bool {
+    let (mut paragraphs, mut monospace) = (0, 0);
+    for el in html.root_element().descendent_elements() {
+        match el.value().name() {
+            "p" => paragraphs += 1,
+            "span" if el.attr("style").is_some_and(|s| s.contains("Courier New")) => monospace += 1,
+            _ => {}
+        }
+    }
+    // В текстах из <pre> бывают отдельные вставки такими же абзацами, их не трогаем.
+    paragraphs > 1000 && monospace * 2 > paragraphs
+}
+
+/// «(В редакции Закона ...)          Глава 4» в одной строке.
+fn split_heading(line: &str) -> Vec<&str> {
+    static GLUED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\S(\s{7,})(?:Глава|РАЗДЕЛ|Раздел)\s+[\dIVXLC]+\s*$").unwrap()
+    });
+    match GLUED.captures(line).and_then(|caps| caps.get(1)) {
+        Some(gap) => vec![&line[..gap.start()], &line[gap.start()..]],
+        None => vec![line],
+    }
+}
+
+/// Текст с исходными пробелами; `<br>` и вложенный абзац — перевод строки.
 fn raw_text(el: ElementRef, out: &mut String) {
     for child in el.children() {
         if let Node::Text(text) = child.value() {
             out.push_str(text);
         } else if let Some(child) = ElementRef::wrap(child) {
-            if child.value().name() == "br" {
+            if matches!(child.value().name(), "br" | "pre" | "p") {
                 out.push('\n');
             }
             raw_text(child, out);
@@ -389,6 +425,34 @@ mod tests {
         let html = "<body><p>Раз&nbsp;&nbsp; <b>два </b> <p>&nbsp;\
                     <p>21<sup><span>1</span></sup>. три<table><tr><td><p>четыре</table>";
         assert_eq!(texts(html), ["Раз два", "21¹. три", "четыре"]);
+    }
+
+    #[test]
+    fn joins_fixed_width_lines_in_paragraphs() {
+        let line =
+            |text: &str| format!("<p><span style='font-family:\"Courier New\"'>{text}</span>");
+        let mut html = line("&nbsp;&nbsp;&nbsp; Нака-") + &line("зание или") + &line("наказание");
+        assert_eq!(texts(&html).len(), 3);
+        // Построчным считается только документ, набранный так целиком.
+        html.push_str(&line("&nbsp;&nbsp;&nbsp; Абзац").repeat(1000));
+        assert_eq!(texts(&html)[0], "Наказание или наказание");
+    }
+
+    #[test]
+    fn separates_note_from_chapter_and_nested_lines() {
+        let html = "<pre>(В редакции Закона КР № 36)          Глава 4</pre>\
+                    <pre>   Раз</pre><pre>   (В редакции <span>2007</span><pre>года № 91)</pre>\
+                    <pre>   Два</pre>";
+        assert_eq!(
+            texts(html),
+            [
+                "(В редакции Закона КР № 36)",
+                "Глава 4",
+                "Раз",
+                "(В редакции 2007 года № 91)",
+                "Два"
+            ]
+        );
     }
 
     #[test]

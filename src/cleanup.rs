@@ -2,13 +2,14 @@
 //!
 //! Старые редакции набирали по-разному, а часть распознали сканером с ошибками
 //! («Пратштрлъгттюм»). Без чистки `git blame` приписывал бы эти отличия закону, создавшему
-//! редакцию. Три правила:
+//! редакцию. Четыре правила:
 //!
 //! 1. Изменение относится к закону из новой пометки под статьёй, даже если сайт поместил его
 //!    в соседнюю редакцию.
 //! 2. Если пометки нет и слова те же, остаётся прежний текст.
 //! 3. Правка, которую одна из следующих редакций отменила без пометки о законе, — опечатка,
 //!    остаётся прежний текст.
+//! 4. Статья, пропавшая из редакции и вернувшаяся в следующих прежней, никуда не пропадала.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -71,6 +72,16 @@ fn clean_file(versions: &[Version], laws: &[Law]) -> Vec<Option<String>> {
     let mut seen = versions[0].laws.clone();
     for (e, version) in versions.iter().enumerate().skip(1) {
         let previous = kept[e - 1].clone();
+        // Статью пропустили при наборе: в следующих редакциях она есть, и та же самая.
+        if let (Some(old), None) = (&previous, &version.text)
+            && versions[e + 1..]
+                .iter()
+                .filter_map(|later| later.text.as_ref())
+                .any(|later| letters(later) == letters(old))
+        {
+            kept.push(previous);
+            continue;
+        }
         let (Some(old), Some(new)) = (&previous, &version.text) else {
             seen.extend(&version.laws);
             kept.push(version.text.clone());
@@ -142,7 +153,7 @@ fn merge(old: &str, new: &str, marked: bool, later: &[Version]) -> String {
 /// Абзацы снова появились в точности такими же, и пометки о законе при этом не было.
 fn is_restored(paragraphs: &[&str], later: &[Version]) -> bool {
     let text = paragraphs.join("\n\n");
-    returned(later, true, |later| later.contains(&text))
+    returned(later, true, |later| later.contains(&text), |_| false)
 }
 
 /// Все отличия слов отменены одной из следующих редакций.
@@ -163,10 +174,13 @@ fn is_typo(old: &str, new: &str, marked: bool, later: &[Version]) -> bool {
             format!(" {} ", words[range].join(" "))
         };
         let (a, b) = (context(&old, a.start, a.end), context(&new, b.start, b.end));
-        let undone = returned(later, marked, |later| {
-            let later = format!(" {} ", words(later).join(" "));
-            later.contains(&a) && !later.contains(&b)
-        });
+        let has = |text: &str, part: &str| format!(" {} ", words(text).join(" ")).contains(part);
+        let undone = returned(
+            later,
+            marked,
+            |later| has(later, &a) && !has(later, &b),
+            |later| has(later, &b),
+        );
         if !undone {
             return false;
         }
@@ -176,12 +190,27 @@ fn is_typo(old: &str, new: &str, marked: bool, later: &[Version]) -> bool {
 }
 
 /// Вернулся ли прежний текст. Если правку сделал закон (`strict`), вернуть текст мог и другой
-/// закон, и тогда обе правки настоящие.
-fn returned(later: &[Version], strict: bool, matches: impl Fn(&str) -> bool) -> bool {
-    later
+/// закон, и тогда обе правки настоящие. Сайт иногда и сам теряет правку закона на несколько
+/// редакций: если потом снова стоит новый текст, ошибкой был возврат.
+fn returned(
+    later: &[Version],
+    strict: bool,
+    is_old: impl Fn(&str) -> bool,
+    is_new: impl Fn(&str) -> bool,
+) -> bool {
+    let Some(at) = later
         .iter()
-        .find(|v| v.text.as_deref().is_some_and(&matches))
-        .is_some_and(|v| !strict || !v.marked)
+        .position(|v| v.text.as_deref().is_some_and(&is_old))
+    else {
+        return false;
+    };
+    if !strict {
+        return true;
+    }
+    !later[at].marked
+        && !later[at + 1..]
+            .iter()
+            .any(|v| v.text.as_deref().is_some_and(&is_new))
 }
 
 /// Буквы и цифры подряд: не зависят от пробелов, дефисов, кавычек и разбивки на абзацы.
@@ -255,6 +284,27 @@ mod tests {
         // Закон мог заменить и один знак.
         let source: [(&str, &[u32]); 2] = [("Отпуск.", &[]), ("Отпуск;", &[1])];
         assert_eq!(run(&source), source.map(|(text, _)| text));
+    }
+
+    #[test]
+    fn ignores_temporary_loss_of_marked_change() {
+        // Закон № 1 поднял штраф, редакцию спустя сайт потерял правку, потом вернул.
+        let (old, new) = ("Штраф до 100 сомов", "Штраф до 200 сомов");
+        let texts = run(&[(old, &[]), (new, &[1]), (old, &[1]), (new, &[1])]);
+        assert_eq!(texts, [old, new, new, new]);
+    }
+
+    #[test]
+    fn ignores_temporary_loss_of_article() {
+        let version = |text: Option<&str>| Version {
+            text: text.map(Into::into),
+            laws: BTreeSet::new(),
+            marked: false,
+        };
+        let versions = [Some("А\n"), None, Some("А\n"), None].map(version);
+        let texts = clean_file(&versions, &(0..4).map(law).collect::<Vec<_>>());
+        let kept = Some("А\n".to_string());
+        assert_eq!(texts, [kept.clone(), kept.clone(), kept, None]);
     }
 
     #[test]

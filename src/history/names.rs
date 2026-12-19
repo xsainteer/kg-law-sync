@@ -15,6 +15,11 @@ pub fn short_title(act: &ActHistory) -> String {
         .split_once(['"', '«'])
         .map(|(_, rest)| rest.trim_end().trim_end_matches(['"', '»']));
     let title = quoted.unwrap_or(&act.name);
+    // «Уголовный кодекс Кыргызской Республики от 1 октября 1997 года № 68»
+    let title = match title.rsplit_once(" от ") {
+        Some((title, date)) if date.starts_with(|c: char| c.is_ascii_digit()) => title,
+        _ => title,
+    };
     title
         .trim_end_matches("Кыргызской Республики")
         .trim_end_matches(" КР")

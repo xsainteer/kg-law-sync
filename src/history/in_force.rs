@@ -2,12 +2,14 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::LazyLock;
 
 use chrono::NaiveDate;
+use regex::Regex;
 
 use super::ActHistory;
 use super::laws::related;
-use crate::convert::Converted;
+use crate::convert::{Converted, README};
 use crate::law::{Law, find_date, find_laws};
 
 /// Когда закон вступает в силу, если не сразу.
@@ -77,6 +79,15 @@ pub fn in_force(
         .into_iter()
         .next()
         .or_else(|| awaited.then(|| InForce::When("срок на сайте не указан".to_string())))
+}
+
+/// Когда кодекс вступает в силу, по его шапке: «(Вводится в действие Законом КР от 24 января
+/// 2017 года № 10 с 1 января 2019 года)».
+pub fn code_in_force(act: &ActHistory) -> Option<NaiveDate> {
+    static TERM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)вводится в действие[^)]*?\sс\s+(\d[^)]*)").unwrap());
+    let readme = act.editions[0].text.files.get(README)?;
+    find_date(&TERM.captures(readme)?[1])
 }
 
 /// Когда снять пометку без точного срока: в день, когда заметили смену статуса, а если
