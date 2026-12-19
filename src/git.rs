@@ -9,6 +9,7 @@ use git2::{FileMode, Oid, Repository, RepositoryInitOptions, Signature, Time};
 
 use crate::history::{Commit, Person};
 
+const TAGS: &str = "refs/tags/";
 const BRANCH: &str = "refs/heads/main";
 /// Бишкек, UTC+6, в минутах.
 const OFFSET: i32 = 6 * 60;
@@ -21,7 +22,9 @@ struct Dir {
 
 /// Строит историю с нуля и переставляет на неё `main`. Одинаковые данные дают те же самые
 /// хэши коммитов, поэтому повторный запуск без изменений ничего не меняет.
-pub fn write(path: &Path, commits: &[Commit]) -> Result<Oid> {
+///
+/// `tags` — имя тега -> номер коммита в `commits`.
+pub fn write(path: &Path, commits: &[Commit], tags: &BTreeMap<String, usize>) -> Result<Oid> {
     let repo = if path.join(".git").exists() {
         Repository::open(path)
     } else {
@@ -31,6 +34,7 @@ pub fn write(path: &Path, commits: &[Commit]) -> Result<Oid> {
 
     let mut root = Dir::default();
     let mut head: Option<Oid> = None;
+    let mut written = Vec::with_capacity(commits.len());
     // Большинство статей от коммита к коммиту не меняется; второй раз их не записываем.
     let mut blobs: HashMap<&str, Oid> = HashMap::new();
     for commit in commits {
@@ -63,10 +67,15 @@ pub fn write(path: &Path, commits: &[Commit]) -> Result<Oid> {
             &tree,
             &parent.iter().collect::<Vec<_>>(),
         )?);
+        written.extend(head);
     }
 
     let head = head.context("история пуста")?;
     repo.reference(BRANCH, head, true, "kg-law-sync build")?;
+    for (name, commit) in tags {
+        let name = format!("{TAGS}{name}");
+        repo.reference(&name, written[*commit], true, "kg-law-sync build")?;
+    }
     repo.set_head(BRANCH)?;
     repo.checkout_head(Some(CheckoutBuilder::new().force()))?;
     Ok(head)
@@ -115,12 +124,15 @@ mod tests {
             commit("2025-01-10T12:00:00", "старый"),
             commit("2025-03-01T12:00:00", "новый"),
         ];
-        let head = write(dir.path(), &commits).unwrap();
-        assert_eq!(write(dir.path(), &commits).unwrap(), head);
+        let tags = BTreeMap::from([("a-2025".to_string(), 0)]);
+        let head = write(dir.path(), &commits, &tags).unwrap();
+        assert_eq!(write(dir.path(), &commits, &tags).unwrap(), head);
 
         let repo = Repository::open(dir.path()).unwrap();
         let last = repo.head().unwrap().peel_to_commit().unwrap();
         assert_eq!(last.parent_count(), 1);
+        let tagged = repo.refname_to_id("refs/tags/a-2025").unwrap();
+        assert_eq!(last.parent_id(0).unwrap(), tagged);
         assert_eq!(last.author().name(), Ok("Жогорку Кенеш"));
         assert_eq!(last.committer().name(), Ok("Президент"));
         // Полдень в Бишкеке — 06:00 UTC.

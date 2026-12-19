@@ -1,6 +1,7 @@
 //! kg-law-sync: законы Кыргызстана из cbd.minjust.gov.kg. Устройство и планы — в PLAN.md.
 
 mod api;
+mod cleanup;
 mod convert;
 mod git;
 mod history;
@@ -207,7 +208,7 @@ async fn build(store: &Store, codes: &[String], out: &Path) -> Result<()> {
     for warning in &history.warnings {
         println!("! {warning}");
     }
-    let head = git::write(out, &history.commits)?;
+    let head = git::write(out, &history.commits, &history.tags)?;
     println!(
         "Коммитов: {}, main: {head}. Репозиторий: {}",
         history.commits.len(),
@@ -304,6 +305,11 @@ fn print_changes(old: &Converted, new: &Converted) {
     let new_notices: BTreeSet<&String> = new.notices.values().flatten().collect();
     for notice in new_notices.difference(&old_notices) {
         println!("  {notice}");
+    }
+    let old_references: BTreeSet<&String> = old.references.values().flatten().collect();
+    let new_references: BTreeSet<&String> = new.references.values().flatten().collect();
+    for reference in new_references.difference(&old_references) {
+        println!("  убрана справка: {reference}");
     }
 }
 

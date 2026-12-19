@@ -19,6 +19,7 @@ pub const README: &str = "README.md";
 /// Имя файла -> абзацы, относящиеся к нему.
 pub type Remarks = BTreeMap<String, Vec<String>>;
 
+#[derive(Clone)]
 pub struct Converted {
     /// Имя файла -> содержимое.
     pub files: BTreeMap<String, String>,
@@ -27,6 +28,8 @@ pub struct Converted {
     pub notes: Remarks,
     /// Убранные баннеры «Внимание! Изменения ... вступают в силу с ...».
     pub notices: Remarks,
+    /// Убранные справки редактора: «См.: Закон КР ...», решения Конституционной палаты.
+    pub references: Remarks,
     /// Когда акт принят парламентом: «Принят Жогорку Кенешем ... 22 сентября 2021 года».
     pub adopted: Option<NaiveDate>,
     /// Места, которые стоит проверить глазами.
@@ -118,6 +121,7 @@ struct Act {
     appendices: Vec<Appendix>,
     notes: Remarks,
     notices: Remarks,
+    references: Remarks,
     warnings: Vec<String>,
 }
 
@@ -133,7 +137,9 @@ enum Place {
 
 pub fn convert(source: &str) -> Result<Converted> {
     let parsed = html::parse(source);
-    let mut act = split(merge_broken_remarks(parsed.blocks))?;
+    let mut blocks = split_glued_headings(merge_broken_remarks(parsed.blocks));
+    drop_source_toc(&mut blocks);
+    let mut act = split(blocks)?;
     // Одна картинка — герб в шапке. Остальные были бы частью текста.
     if parsed.images > 1 {
         act.warnings
@@ -169,11 +175,65 @@ fn check_chapters(act: &mut Act) {
     }
 }
 
+/// «Глава 12 Трудовой распорядок Статья 144. Уставы» одним заголовком.
+fn split_glued_headings(blocks: Vec<Block>) -> Vec<Block> {
+    static GLUED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(Глава\s+\d.*?)\s+(Статья\s+\d+\S*\.\s.*)$").unwrap());
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match GLUED.captures(block.text()) {
+            Some(caps) if block.bold => {
+                for part in [&caps[1], &caps[2]] {
+                    out.push(Block {
+                        content: Content::Text(part.to_string()),
+                        ..block
+                    });
+                }
+            }
+            _ => out.push(block),
+        }
+    }
+    out
+}
+
+/// Отрезает пометку «(В редакции Закона ...)», стоящую в конце абзаца после текста нормы.
+fn cut_trailing_note(block: &mut Block) -> Option<String> {
+    static TRAILING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\s+(\(в редакции закон[^)]*\)\.?)$").unwrap());
+    let Content::Text(text) = &mut block.content else {
+        return None;
+    };
+    let caps = TRAILING.captures(text)?;
+    let note = caps[1].to_string();
+    let start = caps.get(0)?.start();
+    text.truncate(start);
+    Some(note)
+}
+
+/// В старых редакциях перед текстом стоит оглавление. Его первый раздел встречается до первой
+/// статьи дважды; такое оглавление не нужно, README строит своё.
+fn drop_source_toc(blocks: &mut Vec<Block>) {
+    static FIRST_SECTION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^раздел i(\W|$)").unwrap());
+    let first_article = blocks
+        .iter()
+        .position(|b| article_heading(b.text()).is_some())
+        .unwrap_or(blocks.len());
+    let sections: Vec<usize> = (0..first_article)
+        .filter(|&i| FIRST_SECTION.is_match(blocks[i].text()))
+        .collect();
+    if let [toc, body] = sections[..] {
+        blocks.drain(toc..body);
+    }
+}
+
 fn split(blocks: Vec<Block>) -> Result<Act> {
     let mut act = Act::default();
     let mut place = Place::Preamble;
+    let mut in_reference = false;
 
-    for block in blocks {
+    for mut block in blocks {
+        let trailing_note = cut_trailing_note(&mut block);
         let text = block.text();
         let file = match place {
             Place::Article => act.articles.last().map(|a| a.number.file_name()),
@@ -182,11 +242,26 @@ fn split(blocks: Vec<Block>) -> Result<Act> {
         }
         .unwrap_or_else(|| README.to_string());
 
-        if text.starts_with("Внимание!") {
+        if let Some(note) = trailing_note {
+            act.notes.entry(file.clone()).or_default().push(note);
+        }
+        if is_notice(text) || (place == Place::Preamble && is_bare_notice(text)) {
             act.notices.entry(file).or_default().push(text.to_string());
             continue;
         }
-        match remark_kind(text) {
+        // «См.:» и сами ссылки — соседние абзацы курсивом.
+        let remark = remark_kind(text);
+        in_reference = block.italic
+            && remark.is_none()
+            && (is_reference(text) || (in_reference && !is_kyrgyz_only_change(text)));
+        if in_reference {
+            act.references
+                .entry(file)
+                .or_default()
+                .push(text.to_string());
+            continue;
+        }
+        match remark {
             Some(Remark::Amendment) => {
                 act.notes.entry(file).or_default().push(text.to_string());
                 continue;
@@ -219,6 +294,13 @@ fn split(blocks: Vec<Block>) -> Result<Act> {
                     None => number.main == 1,
                 };
                 if block.bold || expected {
+                    // «Статья 425. Исключена в редакции Закона ...»
+                    if is_repealed_title(&title) {
+                        act.notes
+                            .entry(number.file_name())
+                            .or_default()
+                            .push(title.clone());
+                    }
                     act.toc.push(TocItem::Article(act.articles.len()));
                     act.articles.push(Article {
                         number,
@@ -279,7 +361,8 @@ fn merge_broken_remarks(blocks: Vec<Block>) -> Vec<Block> {
         if let Some(prev) = out.last_mut()
             && let Content::Text(prev_text) = &mut prev.content
             && let Content::Text(text) = &block.content
-            && ((block.italic && is_open_notice(prev_text, text)) || OPEN_NOTE.is_match(prev_text))
+            && ((block.italic && is_open_notice(prev_text, text))
+                || (OPEN_NOTE.is_match(prev_text) && !starts_heading(text)))
         {
             prev_text.push(' ');
             prev_text.push_str(text);
@@ -288,6 +371,25 @@ fn merge_broken_remarks(blocks: Vec<Block>) -> Vec<Block> {
         out.push(block);
     }
     out
+}
+
+/// Скобку в конце пометки иногда забывают, и дальше сразу идёт заголовок.
+fn starts_heading(text: &str) -> bool {
+    static HEADING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^(статья|глава|раздел)\s+[\dIVXLC]").unwrap());
+    HEADING.is_match(text)
+}
+
+fn is_notice(text: &str) -> bool {
+    text.starts_with("Внимание!") || text.starts_with("ВНИМАНИЕ!")
+}
+
+/// Баннер над названием акта без слова «Внимание!».
+fn is_bare_notice(text: &str) -> bool {
+    static NOTICE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(изменения, внесенные закон.* вступают в силу|утратил силу)").unwrap()
+    });
+    NOTICE.is_match(text)
 }
 
 /// «Внимание!» отдельным абзацем или перечисление: «...с 1 января 2026 года;» «изменения, ...».
@@ -303,13 +405,35 @@ enum Remark {
     Repeal,
 }
 
+fn is_reference(text: &str) -> bool {
+    text.starts_with("См.")
+        || text.starts_with("Решение Конституционной палаты")
+        || text.starts_with("решение Конституционной палаты")
+}
+
+/// «Законом КР от ... внесены изменения в статью 7, изложенную на государственном языке».
+/// Остаётся в тексте: объясняет, почему русский текст не изменился.
+fn is_kyrgyz_only_change(text: &str) -> bool {
+    text.starts_with("Законом КР") && text.contains("внесены изменения")
+}
+
+fn is_repealed_title(title: &str) -> bool {
+    static REPEALED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^(исключен|утратил).*закон").unwrap());
+    REPEALED.is_match(title)
+}
+
 fn remark_kind(text: &str) -> Option<Remark> {
     static REPEAL: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)\((утрати|исключен).*закон").unwrap());
+        LazyLock::new(|| Regex::new(r"(?i)\(([^()]*\s)?(утрати|исключен).*закон").unwrap());
     static AMENDMENT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^\(.*(в редакции|введен[аоы]?|дополнен[аоы]?)\s.*закон.*\)\.?$").unwrap()
+        Regex::new(
+            r"(?ix)^\(.*(в\ редакции|введен[аоы]?|дополнен[аоы]?)\s.*закон.*\)\.?$
+            |^\(в\ редакции\ закон[^)]*$",
+        )
+        .unwrap()
     });
-    if REPEAL.is_match(text) {
+    if REPEAL.is_match(text) || is_kyrgyz_only_change(text) {
         Some(Remark::Repeal)
     } else if AMENDMENT.is_match(text) {
         Some(Remark::Amendment)
@@ -327,10 +451,13 @@ fn is_appendix_title(text: &str) -> bool {
 fn is_signature_start(block: &Block) -> bool {
     static PUBLISHED: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)^\(?(опубликован|газета)").unwrap());
+    static ADOPTED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^Принят\s+(Законодательн|Жогорку)").unwrap());
     matches!(
         block.text(),
         "Президент" | "Президент Кыргызской Республики"
-    ) || (block.italic && PUBLISHED.is_match(block.text()))
+    ) || ADOPTED.is_match(block.text())
+        || (block.italic && PUBLISHED.is_match(block.text()))
 }
 
 fn heading_level(block: &Block) -> Option<Level> {
@@ -395,7 +522,12 @@ fn render(act: Act) -> Converted {
 
     // README: секции, разделённые пустой строкой.
     let mut sections = Vec::new();
-    if let Some((title, intro)) = act.preamble.split_first() {
+    // Раньше названия бывают дата и строка «КОДЕКС КЫРГЫЗСКОЙ РЕСПУБЛИКИ».
+    let mut preamble = act.preamble;
+    if let Some(title) = preamble.iter().position(|b| b.text().contains(" КОДЕКС")) {
+        preamble[..=title].rotate_right(1);
+    }
+    if let Some((title, intro)) = preamble.split_first() {
         sections.push(format!("# {}", markdown::escape(title.text())));
         sections.push(markdown::blocks(intro));
     }
@@ -422,6 +554,7 @@ fn render(act: Act) -> Converted {
         adopted,
         notes: act.notes,
         notices: act.notices,
+        references: act.references,
         warnings,
     }
 }
@@ -518,6 +651,25 @@ mod tests {
         let converted = convert(source).unwrap();
         assert!(converted.files[README].contains("##### Глава 2. В"));
         assert_eq!(converted.warnings, ["после главы 2 идёт глава 4"]);
+    }
+
+    /// Особенности редакций Трудового кодекса 2004 года (3-22).
+    #[test]
+    fn reads_old_editions() {
+        let source = "<p>КОДЕКС<p>РАЗДЕЛ I. ОБЩАЯ<p>Глава 1. А\
+                      <p>(В редакции Законов КР от 8 октября 2004 года № 181,\
+                      <h2>РАЗДЕЛ I<br>ОБЩАЯ</h2><h2>Глава 1<br>А<br>Статья 1. Б</h2>\
+                      <p>Текст. (В редакции Закона КР от 8 октября 2004 года № 181)\
+                      <p>Принят Законодательным собранием 25 мая 2004 года<p>Президент";
+        let converted = convert(source).unwrap();
+        assert_eq!(
+            converted.files["statya-001.md"],
+            "# Статья 1. Б\n\nТекст.\n"
+        );
+        assert_eq!(converted.notes["statya-001.md"].len(), 1);
+        assert_eq!(converted.files[README].matches("РАЗДЕЛ I").count(), 1);
+        assert_eq!(converted.adopted, NaiveDate::from_ymd_opt(2004, 5, 25));
+        assert!(converted.warnings.is_empty());
     }
 
     #[test]

@@ -2,6 +2,10 @@
 //! Минюст меняет между редакциями без всякого закона, и в `git blame` они давали бы ложные
 //! строки. Исходный HTML лежит в базе, так что вернуть их можно.
 
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+use regex::Regex;
 use scraper::{ElementRef, Html, Node};
 
 /// Строка таблицы: ячейки, каждая — список абзацев.
@@ -60,6 +64,9 @@ struct Builder {
     images: usize,
 }
 
+/// Дефис в конце строки фиксированной ширины, пока неизвестно, перенос это или часть слова.
+const LINE_HYPHEN: char = '\u{ad}';
+
 pub fn parse(html: &str) -> Parsed {
     // Без doctype парсер работает в quirks mode, где <table> не закрывает <p>,
     // а Word закрывающие </p> не пишет.
@@ -67,6 +74,7 @@ pub fn parse(html: &str) -> Parsed {
     let mut builder = Builder::default();
     builder.walk(html.root_element(), Style::default());
     builder.flush();
+    resolve_line_hyphens(&mut builder.blocks);
     Parsed {
         blocks: builder.blocks,
         images: builder.images,
@@ -108,8 +116,17 @@ impl Builder {
                     self.flush();
                     self.table(el, style);
                 }
-                name @ ("p" | "div" | "li" | "td" | "th" | "tr" | "h1" | "h2" | "h3" | "h4"
-                | "h5" | "h6") => {
+                // Тексты до 2009 года набраны строками фиксированной ширины, каждая в своём
+                // <pre>. Если у <pre> есть оформление, это обычный абзац.
+                "pre" if el.value().attrs().next().is_none() => {
+                    let mut lines = String::new();
+                    raw_text(el, &mut lines);
+                    for line in lines.lines() {
+                        self.fixed_width_line(line, style);
+                    }
+                }
+                name @ ("p" | "pre" | "div" | "li" | "td" | "th" | "tr" | "h1" | "h2" | "h3"
+                | "h4" | "h5" | "h6") => {
                     self.flush();
                     style.bold |= name.starts_with('h');
                     style.centered |= is_centered(el);
@@ -119,6 +136,49 @@ impl Builder {
                 _ => self.walk(el, style),
             }
         }
+    }
+
+    /// Собирает абзац из строк фиксированной ширины. Абзац начинается с отступа в два пробела,
+    /// заголовок — с большого отступа, и его следующие строки сдвинуты ещё дальше.
+    fn fixed_width_line(&mut self, line: &str, style: Style) {
+        const TITLE_INDENT: usize = 7;
+        static HEADING: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)^(статья|глава|раздел)\s+[\dIVXLC]").unwrap());
+
+        let text = line.trim();
+        if text.is_empty() {
+            self.flush();
+            return;
+        }
+        let indent = line.chars().take_while(|c| c.is_whitespace()).count();
+        let continues = !self.text.is_empty()
+            && (indent == 0 || indent >= TITLE_INDENT)
+            && !(indent > 0 && HEADING.is_match(text));
+        if !continues {
+            self.flush();
+            // Пустая строка бывает и посреди предложения.
+            let torn = indent == 0 && text.starts_with(char::is_lowercase);
+            if torn
+                && !text.starts_with("от ")
+                && let Some(Block {
+                    content: Content::Text(prev),
+                    ..
+                }) = self.blocks.last_mut()
+            {
+                prev.push(' ');
+                prev.push_str(&normalize_dashes(text));
+                return;
+            }
+        }
+        // «гражданско-» + «правовой»
+        if self.text.ends_with('-') && !self.text.ends_with(" -") {
+            self.text.pop();
+            self.text.push(LINE_HYPHEN);
+        } else {
+            self.push(" ", style);
+        }
+        let centered = style.centered || indent >= TITLE_INDENT;
+        self.push(text, Style { centered, ..style });
     }
 
     /// Word верстает таблицами и подписи («Президент ... С.Н. Жапаров»), и настоящие данные.
@@ -180,6 +240,53 @@ impl Builder {
                 bold,
                 italic,
             });
+        }
+    }
+}
+
+/// «долж-» + «ности» — перенос, «гражданско-» + «правовой» — нет. Решаем по тому, как слово
+/// написано в остальном тексте; если его больше нигде нет, дефис остаётся.
+fn resolve_line_hyphens(blocks: &mut [Block]) {
+    let is_word = |c: char| c.is_alphanumeric() || c == '-' || c == LINE_HYPHEN;
+    if !blocks.iter().any(|b| b.text().contains(LINE_HYPHEN)) {
+        return;
+    }
+    let known: HashSet<String> = blocks
+        .iter()
+        .flat_map(|b| b.text().split(|c| !is_word(c)))
+        .filter(|word| !word.contains(LINE_HYPHEN))
+        .map(str::to_lowercase)
+        .collect();
+    for block in blocks {
+        let Content::Text(text) = &mut block.content else {
+            continue;
+        };
+        while let Some(at) = text.find(LINE_HYPHEN) {
+            let after = at + LINE_HYPHEN.len_utf8();
+            let start = text[..at].rfind(|c| !is_word(c)).map_or(0, |i| {
+                i + text[i..].chars().next().map_or(0, char::len_utf8)
+            });
+            let end = text[after..]
+                .find(|c| !is_word(c))
+                .map_or(text.len(), |i| after + i);
+            let (left, right) = (&text[start..at], &text[after..end]);
+            let is_wrap = !known.contains(&format!("{left}-{right}").to_lowercase())
+                && known.contains(&format!("{left}{right}").to_lowercase());
+            text.replace_range(at..after, if is_wrap { "" } else { "-" });
+        }
+    }
+}
+
+/// Текст с исходными пробелами; `<br>` — перевод строки.
+fn raw_text(el: ElementRef, out: &mut String) {
+    for child in el.children() {
+        if let Node::Text(text) = child.value() {
+            out.push_str(text);
+        } else if let Some(child) = ElementRef::wrap(child) {
+            if child.value().name() == "br" {
+                out.push('\n');
+            }
+            raw_text(child, out);
         }
     }
 }
@@ -294,6 +401,29 @@ mod tests {
 
         let signature = "<table><tr><td>Президент<td>С.Н. Жапаров<tr><td>КР<td></table>";
         assert_eq!(texts(signature), ["Президент", "С.Н. Жапаров", "КР"]);
+    }
+
+    #[test]
+    fn unwraps_fixed_width_lines() {
+        let html = "<pre>          Глава 5. Органы социального партнерства.</pre>\
+                    <pre>                 Коллективные переговоры</pre><pre>&nbsp;</pre>\
+                    <pre>  Статья 35. Органы</pre><pre> </pre>\
+                    <pre>  Для   обеспечения  гражданско-</pre><pre>правовой работы</pre>\
+                    <pre>  образуются комис-</pre><pre>сии, комиссии:</pre><pre>&nbsp;</pre><pre>трёх сторон.</pre>\
+                    <pre style=text-align:center>    Абзац</pre>";
+        let parsed = parse(html);
+        assert_eq!(
+            texts(html),
+            [
+                "Глава 5. Органы социального партнерства. Коллективные переговоры",
+                "Статья 35. Органы",
+                "Для обеспечения гражданско-правовой работы",
+                "образуются комиссии, комиссии: трёх сторон.",
+                "Абзац",
+            ]
+        );
+        let centered: Vec<bool> = parsed.blocks.iter().map(|b| b.centered).collect();
+        assert_eq!(centered, [true, false, false, false, true]);
     }
 
     #[test]

@@ -41,16 +41,33 @@ impl fmt::Display for Law {
 pub fn find_laws(text: &str) -> Vec<Law> {
     // Пишут по-разному: «года № 87», «года N 87», «№4», иногда без слова «года».
     static LAW: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r"{DATE}\s*(?:года|г\.)?\s*(?:№|N)\s*(\d+)")).unwrap()
+        Regex::new(&format!(r"{DATE}[\s-]*(?:года|г\.)?\s*(?:№|N)\s*(\d+)")).unwrap()
     });
-    LAW.captures_iter(text)
-        .filter_map(|caps| {
-            Some(Law {
-                date: date(&caps)?,
-                number: caps[4].parse().ok()?,
-            })
+    // В русский текст попадают и кыргызские ссылки: «2022-жылдын 18-январындагы №4».
+    static KYRGYZ_LAW: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(\d{4})-жылдын\s+(\d{1,2})-([а-я]+)ындагы\s*(?:№|N)\s*(\d+)").unwrap()
+    });
+    let russian = LAW.captures_iter(text).filter_map(|caps| {
+        Some(Law {
+            date: date(&caps)?,
+            number: caps[4].parse().ok()?,
         })
-        .collect()
+    });
+    let kyrgyz = KYRGYZ_LAW.captures_iter(text).filter_map(|caps| {
+        // «январь» -> «январында», «март» -> «мартында»: сравниваем без окончания.
+        let month = MONTHS
+            .iter()
+            .position(|m| m.trim_end_matches(['а', 'я']) == &caps[3])?;
+        Some(Law {
+            date: NaiveDate::from_ymd_opt(
+                caps[1].parse().ok()?,
+                month as u32 + 1,
+                caps[2].parse().ok()?,
+            )?,
+            number: caps[4].parse().ok()?,
+        })
+    });
+    russian.chain(kyrgyz).collect()
 }
 
 /// Первая дата в тексте.
@@ -73,14 +90,17 @@ mod tests {
     #[test]
     fn finds_laws_in_notes() {
         let note = "(В редакции Законов КР от 18 января 2022 года №4, 9 августа 2022 года N 89 , \
-                    25 июля 2023 № 147, 31 февраля 2023 года № 1)";
+                    25 июля 2023 № 147, 31 февраля 2023 года № 1, 18 мая 2012-года № 59, \
+                    2022-жылдын 18-январындагы №4)";
         let laws: Vec<String> = find_laws(note).iter().map(Law::to_string).collect();
         assert_eq!(
             laws,
             [
                 "от 18 января 2022 года № 4",
                 "от 9 августа 2022 года № 89",
-                "от 25 июля 2023 года № 147"
+                "от 25 июля 2023 года № 147",
+                "от 18 мая 2012 года № 59",
+                "от 18 января 2022 года № 4"
             ]
         );
     }

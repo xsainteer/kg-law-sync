@@ -10,9 +10,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, bail};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 
+use crate::cleanup::clean;
 use crate::convert::{Converted, README, file_label};
 use crate::law::{Law, find_date, find_laws};
 
+#[derive(Clone)]
 pub struct ActHistory {
     /// Код на сайте: 3-38.
     pub code: String,
@@ -26,6 +28,7 @@ pub struct ActHistory {
     pub references: Vec<RelatedAct>,
 }
 
+#[derive(Clone)]
 pub struct EditionData {
     pub id: i64,
     /// «03.11.2025 № 249»
@@ -34,6 +37,7 @@ pub struct EditionData {
     pub text: Converted,
 }
 
+#[derive(Clone)]
 pub struct RelatedAct {
     pub document_code: u64,
     pub name: String,
@@ -61,6 +65,8 @@ pub struct Commit {
 
 pub struct History {
     pub commits: Vec<Commit>,
+    /// Последняя версия заменённого кодекса: имя тега -> номер коммита.
+    pub tags: BTreeMap<String, usize>,
     pub warnings: Vec<String>,
 }
 
@@ -86,15 +92,45 @@ enum Event {
     Law(Law),
 }
 
+/// Новый кодекс, занявший папку прежнего.
+struct Successor {
+    act: usize,
+    /// Дата нового кодекса: с неё прежнего нет.
+    date: NaiveDate,
+    /// Закон, отменивший прежний кодекс, если у того есть такая редакция.
+    repealed_by: Option<Law>,
+}
+
 pub fn build(acts: &[ActHistory], today: NaiveDate) -> Result<History> {
     let mut warnings = Vec::new();
+    let mut acts = acts.to_vec();
     let mut steps: BTreeMap<Law, Vec<(usize, usize)>> = BTreeMap::new();
-    for (a, act) in acts.iter().enumerate() {
-        let laws = edition_laws(act, &mut warnings)?;
+    let mut successors: Vec<Option<Successor>> = Vec::new();
+    for a in 0..acts.len() {
+        let mut laws = edition_laws(&acts[a], &mut warnings)?;
+        let mut texts: Vec<&mut Converted> =
+            acts[a].editions.iter_mut().map(|e| &mut e.text).collect();
+        clean(&mut texts, &laws);
+
+        let mut successor = find_successor(&acts, a);
+        if let Some(successor) = &mut successor {
+            let end = laws.partition_point(|law| law.date < successor.date);
+            successor.repealed_by = laws.get(end).copied();
+            if (end..laws.len()).any(|e| !changes(&acts[a], e).all().is_empty()) {
+                warnings.push(format!(
+                    "{}: отброшены изменения, сделанные после замены кодекса",
+                    acts[a].code
+                ));
+            }
+            laws.truncate(end);
+            acts[a].editions.truncate(end);
+        }
+        successors.push(successor);
         for (e, law) in laws.into_iter().enumerate() {
             steps.entry(law).or_default().push((a, e));
         }
     }
+    let acts = &acts[..];
 
     let mut events: BTreeSet<(NaiveDate, Event)> = BTreeSet::new();
     let mut pending_by_law: BTreeMap<Law, Vec<Pending>> = BTreeMap::new();
@@ -109,6 +145,11 @@ pub fn build(acts: &[ActHistory], today: NaiveDate) -> Result<History> {
                 InForce::On(date) => (*date <= today).then_some(*date),
                 InForce::When(_) => released_on(&acts[a], e, *law),
             };
+            // Вступить в силу после отмены кодекса изменения уже не могут.
+            let released = released.filter(|date| {
+                let end = successors[a].as_ref().map(|s| s.date);
+                end.is_none_or(|end| *date < end)
+            });
             if let Some(date) = released {
                 events.insert((date, Event::Release(*law)));
             }
@@ -124,6 +165,7 @@ pub fn build(acts: &[ActHistory], today: NaiveDate) -> Result<History> {
     let mut current: Vec<Option<usize>> = vec![None; acts.len()];
     let mut active: Vec<Pending> = Vec::new();
     let mut commits = Vec::new();
+    let mut tags = BTreeMap::new();
     if let Some((date, _)) = events.first() {
         commits.push(readme_commit(*date));
     }
@@ -135,7 +177,17 @@ pub fn build(acts: &[ActHistory], today: NaiveDate) -> Result<History> {
                 for &(a, e) in editions {
                     current[a] = Some(e);
                 }
-                let message = law_message(acts, law, editions, &new_pending);
+                let replaced: Vec<(usize, &Successor)> = successors
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(old, s)| Some((old, s.as_ref()?)))
+                    .filter(|(_, s)| editions.contains(&(s.act, 0)))
+                    .collect();
+                for (old, _) in &replaced {
+                    active.retain(|p| p.act != *old);
+                    tags.insert(version_tag(&acts[*old]), commits.len() - 1);
+                }
+                let message = law_message(acts, law, editions, &new_pending, &replaced);
                 active.extend(new_pending);
                 let is_base = editions.iter().find(|(_, e)| *e == 0);
                 commits.push(Commit {
@@ -170,7 +222,31 @@ pub fn build(acts: &[ActHistory], today: NaiveDate) -> Result<History> {
             }
         }
     }
-    Ok(History { commits, warnings })
+    Ok(History {
+        commits,
+        tags,
+        warnings,
+    })
+}
+
+/// Следующий по дате акт с той же папкой.
+fn find_successor(acts: &[ActHistory], act: usize) -> Option<Successor> {
+    let adopted = |a: usize| acts[a].editions[0].date;
+    let dir = act_dir(&acts[act]);
+    (0..acts.len())
+        .filter(|&a| adopted(a) > adopted(act) && act_dir(&acts[a]) == dir)
+        .min_by_key(|&a| adopted(a))
+        .map(|a| Successor {
+            act: a,
+            date: adopted(a),
+            repealed_by: None,
+        })
+}
+
+/// `trudovoy-kodeks-2004`
+fn version_tag(act: &ActHistory) -> String {
+    let year = act.editions[0].date.format("%Y");
+    format!("{}-{year}", slug(&short_title(act)))
 }
 
 /// Закон, которым создана каждая редакция: он есть в её пометках, но не было в прежних.
@@ -184,20 +260,28 @@ fn edition_laws(act: &ActHistory, warnings: &mut Vec<String>) -> Result<Vec<Law>
             });
             continue;
         }
+        let date = edition.date;
         let where_ = format!("{} от {}", act.code, edition.name);
         // Номер иногда указан прямо в названии редакции.
         let named = edition
             .name
             .split_once('№')
             .and_then(|(_, n)| n.trim().parse().ok());
-        let mentioned: BTreeSet<Law> = edition
-            .text
-            .notes
-            .values()
-            .flatten()
-            .flat_map(|note| find_laws(note))
-            .filter(|law| law.date == edition.date && !laws.contains(law))
-            .collect();
+        let mentioned_in = |edition: &EditionData| -> BTreeSet<Law> {
+            let notes = edition.text.notes.values().flatten();
+            let notices = edition.text.notices.values().flatten();
+            notes
+                .chain(notices)
+                .flat_map(|note| find_laws(note))
+                .filter(|law| law.date == date && !laws.contains(law))
+                .collect()
+        };
+        // Бывает, что закон забыли упомянуть и добавили пометку только в следующей редакции.
+        let mentioned = act.editions[i..]
+            .iter()
+            .map(mentioned_in)
+            .find(|laws| !laws.is_empty())
+            .unwrap_or_default();
         let law = match (named, mentioned.len()) {
             (Some(number), _) => Law {
                 date: edition.date,
@@ -370,6 +454,7 @@ fn law_message(
     law: Law,
     editions: &[(usize, usize)],
     pending: &[Pending],
+    replaced: &[(usize, &Successor)],
 ) -> String {
     let titles = |base: bool| -> String {
         let titles: Vec<String> = editions
@@ -392,6 +477,19 @@ fn law_message(
         && let Some(related) = related
     {
         paragraphs.push(related.name.trim().to_string());
+    }
+    for (old, successor) in replaced {
+        let old = &acts[*old];
+        let law = Law {
+            date: old.editions[0].date,
+            number: old.number,
+        };
+        let mut text = format!("Заменяет прежний кодекс {law}");
+        if let Some(repeal) = successor.repealed_by {
+            text.push_str(&format!(", утративший силу по Закону КР {repeal}"));
+        }
+        let tag = version_tag(old);
+        paragraphs.push(format!("{text}.\nЕго последняя версия — тег {tag}."));
     }
     for &(a, e) in editions {
         let changes = changes(&acts[a], e);
@@ -482,6 +580,7 @@ fn short_title(act: &ActHistory) -> String {
     let title = quoted.unwrap_or(&act.name);
     title
         .trim_end_matches("Кыргызской Республики")
+        .trim_end_matches(" КР")
         .trim()
         .to_string()
 }
@@ -694,6 +793,46 @@ mod tests {
         assert_eq!(after.len(), 4);
         assert!(after[3].contains("2025-04-05"));
         assert!(!after[3].contains("pending"));
+    }
+
+    /// Новый кодекс с тем же названием занимает папку прежнего одним коммитом.
+    #[test]
+    fn new_code_replaces_old_one() {
+        let old = "<p>КОДЕКС<p><b>Статья 1. А</b><p>Старый.<p><b>Статья 2. Б</b><p>Текст.";
+        let changed = "<p>КОДЕКС<p><b>Статья 1. А</b><p>Правка.\
+                       <p>(В редакции Закона КР от 1 марта 2005 года № 7)\
+                       <p><b>Статья 2. Б</b><p>Текст.";
+        let repealed = format!(
+            "<p>УТРАТИЛ СИЛУ в соответствии с Законом КР от 10 января 2025 года № 24{changed}"
+        );
+        let new = "<p>КОДЕКС<p><b>Статья 1. В</b><p>Новый.";
+        let acts = [
+            act(
+                "3-1",
+                "Трудовой кодекс",
+                106,
+                &[
+                    ("2004-08-04", old),
+                    ("2005-03-01", changed),
+                    ("2025-01-10", &repealed),
+                ],
+            ),
+            act("3-2", "Трудовой кодекс", 23, &[("2025-01-10", new)]),
+        ];
+        let history = build(&acts, day("2025-07-01")).unwrap();
+        assert!(history.warnings.is_empty());
+        assert_eq!(history.commits.len(), 4);
+        assert_eq!(
+            history.tags,
+            BTreeMap::from([("trudovoy-kodeks-2004".to_string(), 2)])
+        );
+        let last = &history.commits[3];
+        let files: Vec<&String> = last.dirs["kg/kodeksy/trudovoy-kodeks"].keys().collect();
+        assert_eq!(files, ["README.md", "statya-001.md"]);
+        assert!(last.message.contains(
+            "Заменяет прежний кодекс от 4 августа 2004 года № 106, \
+             утративший силу по Закону КР от 10 января 2025 года № 24."
+        ));
     }
 
     #[test]
