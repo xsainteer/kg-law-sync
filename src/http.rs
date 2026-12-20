@@ -41,6 +41,9 @@ impl SlowClient {
         let http = reqwest::Client::builder()
             .user_agent("kg-law-sync/0.2 (pet project; slow, polite crawler)")
             .timeout(Duration::from_secs(120))
+            // С серверов GitHub сайт обрывал ответы по HTTP/2 (INTERNAL_ERROR). Запросы идут
+            // по одному, поэтому HTTP/1.1 ничем не хуже.
+            .http1_only()
             .build()
             .context("не удалось создать HTTP-клиент")?;
         Ok(Self { http, pause })
