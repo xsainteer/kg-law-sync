@@ -1,0 +1,96 @@
+# Ежедневное обновление репозитория законов. База между запусками лежит сжатой в
+# kg-law-sync-data одним коммитом. Без изменений в законах ничего не отправляется.
+name: update
+
+on:
+  schedule:
+    # 03:17 по Бишкеку
+    - cron: "17 21 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Опубликовать, даже если история изменилась подозрительно
+        type: boolean
+        default: false
+
+# Для шага, который не даёт GitHub выключить расписание.
+permissions:
+  contents: read
+  actions: write
+
+concurrency: update
+
+env:
+  LAWS: github.com/${{ github.repository_owner }}/kyrgyzstan-laws.git
+  DATA: github.com/${{ github.repository_owner }}/kg-law-sync-data.git
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Собрать программу
+        run: cargo build --release --locked
+
+      - name: Достать базу и опубликованную историю
+        env:
+          TOKEN: ${{ secrets.LAWS_TOKEN }}
+        run: |
+          mkdir data
+          git clone -q --depth 1 "https://${TOKEN:+x-access-token:$TOKEN@}$DATA" saved
+          zstd -q -d --long=30 saved/kg-law-sync.db.zst -o data/kg-law-sync.db
+          git clone -q "https://$LAWS" data/laws
+
+      - name: Скачать новое и собрать историю
+        id: update
+        env:
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        run: |
+          target/release/kg-law-sync update $FORCE
+          old=$(git -C data/laws rev-parse origin/main)
+          new=$(git -C data/laws rev-parse main)
+          echo "old=$old" >> "$GITHUB_OUTPUT"
+          if [ "$old" != "$new" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+
+      # Раньше публикации: без этих данных историю было бы не повторить.
+      - name: Сохранить базу
+        if: steps.update.outputs.changed
+        env:
+          TOKEN: ${{ secrets.LAWS_TOKEN }}
+        run: |
+          sqlite3 data/kg-law-sync.db "VACUUM INTO 'data/packed.db'"
+          zstd -q -f -9 --long=30 -T0 data/packed.db -o saved/kg-law-sync.db.zst
+          cd saved
+          git add kg-law-sync.db.zst
+          git -c user.name=kg-law-sync -c user.email=kg-law-sync@laws.invalid \
+            commit -q --amend --reset-author -m "Database of $(TZ=Asia/Bishkek date +%F)"
+          git push -q --force "https://x-access-token:$TOKEN@$DATA" HEAD:main
+
+      - name: Опубликовать законы
+        if: steps.update.outputs.changed
+        env:
+          TOKEN: ${{ secrets.LAWS_TOKEN }}
+          OLD: ${{ steps.update.outputs.old }}
+        run: |
+          cd data/laws
+          url="https://x-access-token:$TOKEN@$LAWS"
+          git push -q --force-with-lease="main:$OLD" "$url" main
+          git push -q --force "$url" 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
+
+      # В публичном репозитории без новых коммитов расписание выключается через 60 дней.
+      - name: Оставить расписание включённым
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/update.yml/enable"

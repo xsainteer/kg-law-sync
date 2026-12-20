@@ -5,6 +5,7 @@ mod cleanup;
 mod commands;
 mod convert;
 mod git;
+mod guard;
 mod history;
 mod http;
 mod initiators;
@@ -83,6 +84,15 @@ enum Command {
         /// Коды актов; без них — все скачанные
         codes: Vec<String>,
     },
+    /// Скачать новое, собрать историю и проверить, можно ли заменить ею опубликованную
+    Update {
+        /// Пауза перед каждым запросом, секунд
+        #[arg(long, default_value_t = 10)]
+        pause: u64,
+        /// Не останавливаться, если история изменилась подозрительно
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[tokio::main]
@@ -125,7 +135,19 @@ async fn main() -> Result<()> {
         }
         Command::Initiators => commands::initiators::print_initiators(&store).await,
         Command::Build { codes } => {
-            commands::build::build(&store, &codes, &cli.data.join("laws")).await
+            commands::build::build(&store, &codes, &cli.data.join("laws")).await?;
+            Ok(())
+        }
+        Command::Update { pause, force } => {
+            let pause = Duration::from_secs(pause);
+            commands::update::update(
+                &store,
+                &CbdClient::new(pause)?,
+                &KeneshClient::new(pause)?,
+                &cli.data.join("laws"),
+                force,
+            )
+            .await
         }
     }
 }

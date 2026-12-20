@@ -190,6 +190,18 @@ impl Store {
         .await?)
     }
 
+    /// Коды актов, у которых ещё могут появиться редакции.
+    pub async fn acts_in_use(&self) -> Result<Vec<String>> {
+        let query = "SELECT code FROM acts WHERE status IS NOT 'Утратил силу' ORDER BY code";
+        Ok(sqlx::query_scalar(query).fetch_all(&self.pool).await?)
+    }
+
+    /// 50 для `3-50`.
+    pub async fn last_code_number(&self) -> Result<Option<i64>> {
+        let query = "SELECT max(CAST(substr(code, 3) AS INTEGER)) FROM acts WHERE code LIKE '3-%'";
+        Ok(sqlx::query_scalar(query).fetch_one(&self.pool).await?)
+    }
+
     /// Редакции акта с последней версией текста, от старой к новой.
     pub async fn editions_with_text(&self, code: &str, lang: &str) -> Result<Vec<StoredEdition>> {
         Ok(sqlx::query_as(

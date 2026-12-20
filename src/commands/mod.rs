@@ -6,3 +6,4 @@ pub mod convert;
 pub mod fetch;
 pub mod initiators;
 mod load;
+pub mod update;

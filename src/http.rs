@@ -18,6 +18,18 @@ impl std::fmt::Display for Blocked {
 
 impl std::error::Error for Blocked {}
 
+/// Такого документа на сайте нет.
+#[derive(Debug)]
+pub struct NotFound(String);
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for NotFound {}
+
 pub struct SlowClient {
     http: reqwest::Client,
     /// Пауза перед каждым запросом, чтобы не нагружать сайт.
@@ -50,6 +62,9 @@ impl SlowClient {
                             format!("{url}: HTTP {status} (попытка {attempt}/{MAX_ATTEMPTS})");
                         if matches!(status.as_u16(), 403 | 429) {
                             return Err(Blocked(text).into());
+                        }
+                        if status.as_u16() == 404 {
+                            return Err(NotFound(text).into());
                         }
                         bail!(text);
                     }
