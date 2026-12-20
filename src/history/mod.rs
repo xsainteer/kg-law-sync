@@ -142,6 +142,11 @@ impl EditionRef {
     }
 }
 
+/// README репозитория законов. Он появился, когда история уже была опубликована, поэтому лежит
+/// в отдельном коммите этого дня: в первом он изменил бы все хэши.
+const REPOSITORY_README: &str = include_str!("repository.md");
+const REPOSITORY_README_DATE: NaiveDate = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Event {
     /// Новый кодекс вступил в силу, его ветка вливается в `main`. Идёт раньше `Release`: правки
@@ -149,6 +154,7 @@ enum Event {
     Merge(usize),
     /// Идёт раньше законов того же дня: в силу вступают с начала суток.
     Release(Law),
+    Readme,
     Law(Law),
 }
 
@@ -226,6 +232,7 @@ pub fn build(
         match event {
             Event::Law(law) => writer.law(law),
             Event::Release(law) => writer.release(law, date),
+            Event::Readme => writer.readme(date),
             Event::Merge(act) => writer.merge(act, date),
         }
     }
@@ -324,6 +331,9 @@ fn schedule(plan: &Plan, today: NaiveDate, warnings: &mut Vec<String>) -> Schedu
         if successor.in_branch && successor.date <= today {
             events.insert((successor.date, Event::Merge(successor.act)));
         }
+    }
+    if REPOSITORY_README_DATE <= today {
+        events.insert((REPOSITORY_README_DATE, Event::Readme));
     }
     for (law, editions) in &plan.steps {
         events.insert((law.date, Event::Law(*law)));
@@ -500,6 +510,19 @@ impl<'a> Writer<'a> {
         self.tags.insert(version_tag(act), tag);
     }
 
+    fn readme(&mut self, date: NaiveDate) {
+        let files = BTreeMap::from([(README.to_string(), REPOSITORY_README.to_string())]);
+        let commit = Commit {
+            when: date.and_time(NaiveTime::MIN),
+            author: robot(),
+            committer: robot(),
+            message: "README: описание репозитория\n".to_string(),
+            parents: Vec::new(),
+            dirs: BTreeMap::from([(String::new(), files)]),
+        };
+        self.push(None, commit);
+    }
+
     fn merge(&mut self, act: usize, date: NaiveDate) {
         let (Some((old, successor)), Some(step), Some(tip)) = (
             self.predecessor(act),
@@ -673,6 +696,17 @@ mod tests {
                 .collect(),
             references: Vec::new(),
         }
+    }
+
+    #[test]
+    fn readme_comes_after_older_laws() {
+        let text = "<p>КОДЕКС<p><b>Статья 1. А</b><p>Текст.";
+        let acts = [act("3-1", "Уголовный кодекс", 5, &[("2025-01-10", text)])];
+        let build = |today: &str| build(&acts, &BTreeMap::new(), day(today)).unwrap();
+        assert_eq!(build("2026-12-20").commits.len(), 1);
+        let history = build("2026-12-21");
+        assert_eq!(history.main, 1);
+        assert!(history.commits[1].dirs[""].contains_key(README));
     }
 
     /// Закон № 7 меняет два кодекса и вступает в силу позже, чем принят закон № 8.
