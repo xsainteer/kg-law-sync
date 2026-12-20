@@ -1,4 +1,4 @@
-//! kg-law-sync: законы Кыргызстана из cbd.minjust.gov.kg. Устройство и планы — в PLAN.md.
+//! kg-law-sync: законы Кыргызстана из cbd.minjust.gov.kg.
 
 mod api;
 mod cleanup;
