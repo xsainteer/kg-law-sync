@@ -163,6 +163,29 @@ fn replacement(old: &ActHistory, new: &ActHistory, successor: &Successor) -> Str
     format!("{text}.\nЕго последняя версия — тег {tag}.")
 }
 
+/// Тег стоит на последнем коммите перед отменой кодекса, а тот обычно о другом законе. Без
+/// своего описания GitHub показал бы у тега сообщение этого коммита.
+pub fn tag_message(old: &ActHistory, reason: &str) -> String {
+    format!(
+        "{}: последняя версия\n\n{}.\n{reason}\n\n\
+         Тег указывает на последний коммит перед этим, сам коммит может быть о другом кодексе.\n",
+        short_title(old),
+        code_title(old)
+    )
+}
+
+/// `in_force` — если новый кодекс вступил в силу позже, чем подписан.
+pub fn replaced_reason(new: &ActHistory, in_force: Option<NaiveDate>) -> String {
+    let term = in_force.map_or_else(String::new, |date| {
+        format!(", действует с {}", russian_date(date))
+    });
+    format!("Заменён: {} ({}){term}.", code_title(new), short_title(new))
+}
+
+pub fn repealed_reason(law: Law) -> String {
+    format!("Отменён, нового кодекса вместо него нет: {}.", law.title())
+}
+
 /// Новый кодекс вступил в силу: его ветка вливается в `main`.
 pub fn merge_message(acts: &[ActHistory], old: usize, successor: &Successor) -> String {
     let new = &acts[successor.act];

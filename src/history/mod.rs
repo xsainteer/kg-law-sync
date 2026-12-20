@@ -25,7 +25,9 @@ use crate::law::Law;
 use crate::parallel;
 use in_force::{InForce, Pending, code_in_force, in_force, released_on};
 use laws::{add_missing_editions, drop_status_edition, edition_laws, law_title, repealed_by};
-use message::{law_message, merge_message, release_message};
+use message::{
+    law_message, merge_message, release_message, repealed_reason, replaced_reason, tag_message,
+};
 use names::{act_dir, adopting_body, amending_bodies, president, robot, short_title, version_tag};
 
 #[derive(Clone)]
@@ -92,7 +94,7 @@ pub struct Commit {
 pub struct History {
     pub commits: Vec<Commit>,
     /// Последняя версия заменённого кодекса: имя тега -> номер коммита.
-    pub tags: BTreeMap<String, usize>,
+    pub tags: BTreeMap<String, Tag>,
     /// Последний коммит `main`.
     pub main: usize,
     /// Подписанные кодексы, которые ещё не вступили в силу: имя ветки -> номер коммита.
@@ -122,6 +124,15 @@ enum Event {
     /// Идёт раньше законов того же дня: в силу вступают с начала суток.
     Release(Law),
     Law(Law),
+}
+
+/// Последняя версия прежнего кодекса.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tag {
+    pub commit: usize,
+    pub when: NaiveDateTime,
+    pub author: Person,
+    pub message: String,
 }
 
 /// Новый кодекс, занявший папку прежнего.
@@ -330,7 +341,7 @@ struct Writer<'a> {
     main: Option<usize>,
     /// Акт -> последний коммит его ветки.
     branches: BTreeMap<usize, usize>,
-    tags: BTreeMap<String, usize>,
+    tags: BTreeMap<String, Tag>,
 }
 
 impl<'a> Writer<'a> {
@@ -411,8 +422,8 @@ impl<'a> Writer<'a> {
             .filter_map(|step| self.predecessor(step.act))
             .collect();
         if branch.is_none() {
-            for (old, _) in &replaced {
-                self.retire(*old);
+            for (old, successor) in &replaced {
+                self.retire(*old, law.date, &replaced_reason(&acts[successor.act], None));
             }
         }
         let repealed: Vec<EditionRef> = editions
@@ -421,7 +432,7 @@ impl<'a> Writer<'a> {
             .filter(|step| self.plan.is_repeal(*step))
             .collect();
         for step in &repealed {
-            self.retire(step.act);
+            self.retire(step.act, law.date, &repealed_reason(law));
         }
         let message = law_message(
             acts,
@@ -450,10 +461,17 @@ impl<'a> Writer<'a> {
     }
 
     /// Прежнего кодекса больше нет, на его последнюю версию ставится тег.
-    fn retire(&mut self, old: usize) {
+    fn retire(&mut self, old: usize, date: NaiveDate, reason: &str) {
         self.active.retain(|p| p.act != old);
-        let tag = version_tag(&self.plan.acts[old]);
-        self.tags.extend(self.main.map(|last| (tag, last)));
+        let act = &self.plan.acts[old];
+        let Some(commit) = self.main else { return };
+        let tag = Tag {
+            commit,
+            when: date.and_time(NaiveTime::MIN),
+            author: robot(),
+            message: tag_message(act, reason),
+        };
+        self.tags.insert(version_tag(act), tag);
     }
 
     fn merge(&mut self, act: usize, date: NaiveDate) {
@@ -464,7 +482,8 @@ impl<'a> Writer<'a> {
         ) else {
             return;
         };
-        self.retire(old);
+        let reason = replaced_reason(&self.plan.acts[act], Some(date));
+        self.retire(old, date, &reason);
         let commit = Commit {
             when: date.and_time(NaiveTime::MIN),
             author: robot(),
@@ -750,9 +769,12 @@ mod tests {
         assert!(history.warnings.is_empty());
         assert_eq!(history.commits.len(), 3);
         assert_eq!(
-            history.tags,
-            BTreeMap::from([("trudovoy-kodeks-2004".to_string(), 1)])
+            history.tags.keys().collect::<Vec<_>>(),
+            ["trudovoy-kodeks-2004"]
         );
+        let tag = &history.tags["trudovoy-kodeks-2004"];
+        assert_eq!(tag.commit, 1);
+        insta::assert_snapshot!(tag.message);
         let last = &history.commits[2];
         let files: Vec<&String> = last.dirs["kg/kodeksy/trudovoy-kodeks"].keys().collect();
         assert_eq!(files, ["README.md", "statya-001.md"]);
@@ -793,7 +815,7 @@ mod tests {
         assert_eq!(parents, expected);
         assert_eq!(history.main, 3);
         assert!(history.branches.is_empty());
-        assert_eq!(history.tags["ugolovnyy-kodeks-1997"], 2);
+        assert_eq!(history.tags["ugolovnyy-kodeks-1997"].commit, 2);
         let dir = "kg/kodeksy/ugolovnyy-kodeks";
         assert_eq!(history.commits[3].dirs[dir], history.commits[1].dirs[dir]);
         insta::assert_snapshot!(
@@ -878,7 +900,12 @@ mod tests {
                 "Закон КР от 2 июля 2011 года № 68: утратил силу Кодекс о выборах в\n"
             )
         );
-        assert_eq!(history.tags["kodeks-o-vyborakh-v-1999"], 0);
+        assert_eq!(history.tags["kodeks-o-vyborakh-v-1999"].commit, 0);
+        assert!(
+            history.tags["kodeks-o-vyborakh-v-1999"]
+                .message
+                .contains("Закон КР от 2 июля 2011 года № 68")
+        );
     }
 
     #[test]

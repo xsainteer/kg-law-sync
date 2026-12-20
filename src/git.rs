@@ -6,12 +6,12 @@ use std::path::Path;
 use std::rc::Rc;
 
 use anyhow::{Context, Result};
+use chrono::NaiveDateTime;
 use git2::build::CheckoutBuilder;
 use git2::{FileMode, Oid, Repository, RepositoryInitOptions, Signature, Time};
 
 use crate::history::{History, Person};
 
-const TAGS: &str = "refs/tags/";
 const BRANCHES: &str = "refs/heads/";
 const MAIN: &str = "refs/heads/main";
 /// Бишкек, UTC+6, в минутах.
@@ -67,10 +67,7 @@ pub fn write(path: &Path, history: &History) -> Result<Oid> {
             .iter()
             .map(|p| repo.find_commit(written[*p].0));
         let parents = parents.collect::<Result<Vec<_>, _>>()?;
-        let time = Time::new(
-            commit.when.and_utc().timestamp() - i64::from(OFFSET) * 60,
-            OFFSET,
-        );
+        let time = bishkek(commit.when);
         let oid = repo.commit(
             None,
             &signature(&commit.author, &time)?,
@@ -84,15 +81,22 @@ pub fn write(path: &Path, history: &History) -> Result<Oid> {
 
     let head = written[history.main].0;
     repo.reference(MAIN, head, true, "kg-law-sync build")?;
-    for (prefix, names) in [(TAGS, &history.tags), (BRANCHES, &history.branches)] {
-        for (name, commit) in names {
-            let name = format!("{prefix}{name}");
-            repo.reference(&name, written[*commit].0, true, "kg-law-sync build")?;
-        }
+    for (name, tag) in &history.tags {
+        let commit = repo.find_object(written[tag.commit].0, None)?;
+        let tagger = signature(&tag.author, &bishkek(tag.when))?;
+        repo.tag(name, &commit, &tagger, &tag.message, true)?;
+    }
+    for (name, commit) in &history.branches {
+        let name = format!("{BRANCHES}{name}");
+        repo.reference(&name, written[*commit].0, true, "kg-law-sync build")?;
     }
     repo.set_head(MAIN)?;
     repo.checkout_head(Some(CheckoutBuilder::new().force()))?;
     Ok(head)
+}
+
+fn bishkek(when: NaiveDateTime) -> Time {
+    Time::new(when.and_utc().timestamp() - i64::from(OFFSET) * 60, OFFSET)
 }
 
 fn signature(person: &Person, time: &Time) -> Result<Signature<'static>> {
@@ -124,7 +128,7 @@ fn write_tree(repo: &Repository, dir: &Dir) -> Result<Oid> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::Commit;
+    use crate::history::{Commit, Tag};
 
     fn commit(when: &str, text: &str, parents: &[usize]) -> Commit {
         let person = |name: &str| Person {
@@ -147,12 +151,18 @@ mod tests {
     #[test]
     fn writes_reproducible_history() {
         let dir = tempfile::tempdir().unwrap();
+        let tag = Tag {
+            commit: 0,
+            when: "2025-03-01T00:00:00".parse().unwrap(),
+            author: commit("2025-03-01T00:00:00", "", &[]).author,
+            message: "Прежний кодекс\n".into(),
+        };
         let mut history = History {
             commits: vec![
                 commit("2025-01-10T12:00:00", "старый", &[]),
                 commit("2025-03-01T12:00:00", "новый", &[0]),
             ],
-            tags: BTreeMap::from([("a-2025".to_string(), 0)]),
+            tags: BTreeMap::from([("a-2025".to_string(), tag)]),
             main: 1,
             branches: BTreeMap::new(),
             warnings: Vec::new(),
@@ -163,8 +173,10 @@ mod tests {
         let repo = Repository::open(dir.path()).unwrap();
         let last = repo.head().unwrap().peel_to_commit().unwrap();
         assert_eq!(last.parent_count(), 1);
-        let tagged = repo.refname_to_id("refs/tags/a-2025").unwrap();
-        assert_eq!(last.parent_id(0).unwrap(), tagged);
+        let tag = repo.find_reference("refs/tags/a-2025").unwrap();
+        let tag = tag.peel_to_tag().unwrap();
+        assert_eq!(last.parent_id(0).unwrap(), tag.target_id());
+        assert_eq!(tag.message(), Ok(Some("Прежний кодекс\n")));
         assert_eq!(last.author().name(), Ok("Жогорку Кенеш"));
         assert_eq!(last.committer().name(), Ok("Президент"));
         // Полдень в Бишкеке — 06:00 UTC.
