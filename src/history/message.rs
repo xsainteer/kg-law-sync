@@ -10,7 +10,7 @@ use super::names::{short_title, version_tag};
 use super::{ActHistory, EditionRef, Successor, changes};
 use crate::convert::file_label;
 use crate::initiators::Initiative;
-use crate::law::Law;
+use crate::law::{Law, russian_date};
 
 pub fn law_message(
     acts: &[ActHistory],
@@ -18,24 +18,43 @@ pub fn law_message(
     editions: &[EditionRef],
     pending: &[Pending],
     replaced: &[(usize, &Successor)],
+    repealed: &[EditionRef],
     initiative: Option<&Initiative>,
 ) -> String {
-    let titles = |base: bool| -> String {
-        let titles: Vec<String> = editions
-            .iter()
-            .filter(|step| step.is_base() == base)
-            .map(|step| short_title(&acts[step.act]))
-            .collect();
-        titles.join(", ")
-    };
-    let base = titles(true);
-    let subject = if base.is_empty() {
-        format!("Закон КР {law}: изменения в {}", titles(false))
-    } else {
-        format!("Кодекс КР {law}: {base}")
+    let base: Vec<String> = editions
+        .iter()
+        .filter(|step| step.is_base())
+        .map(|step| short_title(&acts[step.act]))
+        .collect();
+    let base = base.join(", ");
+    let base_act = editions.iter().find(|s| s.is_base()).map(|s| &acts[s.act]);
+    let subject = match base_act {
+        Some(act) => format!("{}: {base}", code_title(act)),
+        None => {
+            let names = |gone: bool| -> String {
+                let names = editions.iter().filter(|s| repealed.contains(s) == gone);
+                let names: Vec<String> = names.map(|s| short_title(&acts[s.act])).collect();
+                names.join(", ")
+            };
+            let parts = [("изменения в", names(false)), ("утратил силу", names(true))];
+            let parts: Vec<String> = parts
+                .into_iter()
+                .filter(|(_, names)| !names.is_empty())
+                .map(|(what, names)| format!("{what} {names}"))
+                .collect();
+            format!("{}: {}", law.title(), parts.join("; "))
+        }
     };
 
     let mut paragraphs = vec![subject];
+    if let Some(act) = base_act
+        && act.adopted != law.date
+    {
+        paragraphs.push(format!(
+            "На сайте нет первоначального текста: самый ранний дан по состоянию на {}.",
+            russian_date(act.text_as_of.unwrap_or(law.date))
+        ));
+    }
     let related = editions
         .iter()
         .find_map(|step| related(&acts[step.act], law));
@@ -54,10 +73,19 @@ pub fn law_message(
                 base_law(&acts[*old])
             )
         } else {
-            replacement(&acts[*old], successor)
+            replacement(&acts[*old], &acts[successor.act], successor)
         });
     }
-    for step in editions {
+    for step in repealed {
+        let act = &acts[step.act];
+        paragraphs.push(format!(
+            "{} {} удалён, его последняя версия — тег {}.",
+            short_title(act),
+            base_law(act),
+            version_tag(act)
+        ));
+    }
+    for step in editions.iter().filter(|step| !repealed.contains(step)) {
         let act = &acts[step.act];
         let changes = changes(act, step.edition);
         let lines: Vec<String> = [
@@ -112,15 +140,23 @@ pub fn law_message(
 
 /// Закон, которым принят сам кодекс.
 fn base_law(act: &ActHistory) -> Law {
-    Law {
-        date: act.editions[0].date,
-        number: act.number,
-    }
+    Law::new(act.adopted, act.number)
 }
 
-fn replacement(old: &ActHistory, successor: &Successor) -> String {
+/// «Кодекс КР от 28 октября 2021 года № 127»
+fn code_title(act: &ActHistory) -> String {
+    let country = if act.is_soviet() {
+        "Киргизской ССР"
+    } else {
+        "КР"
+    };
+    format!("Кодекс {country} {}", base_law(act))
+}
+
+fn replacement(old: &ActHistory, new: &ActHistory, successor: &Successor) -> String {
     let mut text = format!("Заменяет прежний кодекс {}", base_law(old));
-    if let Some(repeal) = successor.repealed_by {
+    // Иногда прежний кодекс отменён самим новым кодексом, а не отдельным законом.
+    if let Some(repeal) = successor.repealed_by.filter(|law| *law != base_law(new)) {
         text.push_str(&format!(", утративший силу по Закону КР {repeal}"));
     }
     let tag = version_tag(old);
@@ -131,12 +167,12 @@ fn replacement(old: &ActHistory, successor: &Successor) -> String {
 pub fn merge_message(acts: &[ActHistory], old: usize, successor: &Successor) -> String {
     let new = &acts[successor.act];
     format!(
-        "Вступил в силу Кодекс КР {}: {}\n\n\
+        "Вступил в силу {}: {}\n\n\
          Слияние ветки {}.\n\n{}\n\nIn-force: {}\n",
-        base_law(new),
+        code_title(new),
         short_title(new),
         version_tag(new),
-        replacement(&acts[old], successor),
+        replacement(&acts[old], new, successor),
         successor.date
     )
 }
@@ -146,14 +182,15 @@ pub fn release_message(law: Law, date: NaiveDate, released: &[Pending]) -> Strin
         .iter()
         .any(|p| matches!(p.in_force, InForce::On(_)));
     if is_exact {
-        return format!("Вступил в силу Закон КР {law}\n\nIn-force: {date}\n");
+        return format!("Вступил в силу {}\n\nIn-force: {date}\n", law.title());
     }
     let terms: BTreeSet<String> = released.iter().map(|p| p.in_force.to_string()).collect();
     let terms = terms.into_iter().collect::<Vec<_>>().join("; ");
     format!(
-        "Снята пометка о вступлении в силу: Закон КР {law}\n\n\
+        "Снята пометка о вступлении в силу: {}\n\n\
          Срок был: {terms}.\n\
-         Точная дата неизвестна: с этого дня сайт не отмечает закон как не вступивший.\n"
+         Точная дата неизвестна: с этого дня сайт не отмечает закон как не вступивший.\n",
+        law.title()
     )
 }
 

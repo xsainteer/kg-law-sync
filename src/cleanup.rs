@@ -21,10 +21,26 @@ use crate::law::{Law, find_laws};
 /// Статья в одной редакции.
 struct Version {
     text: Option<String>,
+    /// Слова текста через пробел, с пробелами по краям. Текст сравнивается с каждой следующей
+    /// редакцией, поэтому слова считаем один раз.
+    words: String,
     /// Законы из пометок под статьёй.
     laws: BTreeSet<Law>,
     /// В этой редакции у статьи появилась пометка о новом законе.
     marked: bool,
+}
+
+impl Version {
+    fn new(text: Option<String>, laws: BTreeSet<Law>, previous: Option<&Version>) -> Self {
+        Self {
+            words: text
+                .as_deref()
+                .map_or_else(String::new, |t| spaced(&words(t))),
+            text,
+            marked: previous.is_some_and(|previous| !laws.is_subset(&previous.laws)),
+            laws,
+        }
+    }
 }
 
 /// `laws[i]` — закон, создавший `editions[i]`.
@@ -54,13 +70,8 @@ fn versions(editions: &[&mut Converted], name: &str) -> Vec<Version> {
             .flatten()
             .flat_map(|note| find_laws(note))
             .collect();
-        versions.push(Version {
-            text: edition.files.get(name).cloned(),
-            marked: versions
-                .last()
-                .is_some_and(|prev| !laws.is_subset(&prev.laws)),
-            laws,
-        });
+        let text = edition.files.get(name).cloned();
+        versions.push(Version::new(text, laws, versions.last()));
     }
     versions
 }
@@ -153,7 +164,12 @@ fn merge(old: &str, new: &str, marked: bool, later: &[Version]) -> String {
 /// Абзацы снова появились в точности такими же, и пометки о законе при этом не было.
 fn is_restored(paragraphs: &[&str], later: &[Version]) -> bool {
     let text = paragraphs.join("\n\n");
-    returned(later, true, |later| later.contains(&text), |_| false)
+    returned(
+        later,
+        true,
+        |later| later.text.as_ref().is_some_and(|t| t.contains(&text)),
+        |_| false,
+    )
 }
 
 /// Все отличия слов отменены одной из следующих редакций.
@@ -171,15 +187,14 @@ fn is_typo(old: &str, new: &str, marked: bool, later: &[Version]) -> bool {
         // Вместе с соседними словами: «пункте 6 настоящей».
         let context = |words: &[String], start: usize, end: usize| {
             let range = start.saturating_sub(1)..(end + 1).min(words.len());
-            format!(" {} ", words[range].join(" "))
+            spaced(&words[range])
         };
         let (a, b) = (context(&old, a.start, a.end), context(&new, b.start, b.end));
-        let has = |text: &str, part: &str| format!(" {} ", words(text).join(" ")).contains(part);
         let undone = returned(
             later,
             marked,
-            |later| has(later, &a) && !has(later, &b),
-            |later| has(later, &b),
+            |later| later.words.contains(&a) && !later.words.contains(&b),
+            |later| later.words.contains(&b),
         );
         if !undone {
             return false;
@@ -195,13 +210,10 @@ fn is_typo(old: &str, new: &str, marked: bool, later: &[Version]) -> bool {
 fn returned(
     later: &[Version],
     strict: bool,
-    is_old: impl Fn(&str) -> bool,
-    is_new: impl Fn(&str) -> bool,
+    is_old: impl Fn(&Version) -> bool,
+    is_new: impl Fn(&Version) -> bool,
 ) -> bool {
-    let Some(at) = later
-        .iter()
-        .position(|v| v.text.as_deref().is_some_and(&is_old))
-    else {
+    let Some(at) = later.iter().position(|v| v.text.is_some() && is_old(v)) else {
         return false;
     };
     if !strict {
@@ -210,12 +222,16 @@ fn returned(
     !later[at].marked
         && !later[at + 1..]
             .iter()
-            .any(|v| v.text.as_deref().is_some_and(&is_new))
+            .any(|v| v.text.is_some() && is_new(v))
 }
 
 /// Буквы и цифры подряд: не зависят от пробелов, дефисов, кавычек и разбивки на абзацы.
 fn letters(text: &str) -> String {
     words(text).concat()
+}
+
+fn spaced(words: &[String]) -> String {
+    format!(" {} ", words.join(" "))
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -232,7 +248,7 @@ mod tests {
 
     fn law(number: u32) -> Law {
         let date = format!("{}-01-01", 2000 + number).parse().unwrap();
-        Law { date, number }
+        Law::new(date, number)
     }
 
     /// Прогоняет одну статью; редакцию `i` создал закон № `i`, у редакции — текст и законы
@@ -242,11 +258,11 @@ mod tests {
         let mut versions: Vec<Version> = Vec::new();
         for (text, noted) in editions {
             let laws: BTreeSet<Law> = noted.iter().copied().map(law).collect();
-            versions.push(Version {
-                text: Some(format!("{text}\n")),
-                marked: versions.last().is_some_and(|p| !laws.is_subset(&p.laws)),
+            versions.push(Version::new(
+                Some(format!("{text}\n")),
                 laws,
-            });
+                versions.last(),
+            ));
         }
         let texts = clean_file(&versions, &laws);
         let trim = |text: Option<String>| text.unwrap().trim_end().to_string();
@@ -296,11 +312,8 @@ mod tests {
 
     #[test]
     fn ignores_temporary_loss_of_article() {
-        let version = |text: Option<&str>| Version {
-            text: text.map(Into::into),
-            laws: BTreeSet::new(),
-            marked: false,
-        };
+        let version =
+            |text: Option<&str>| Version::new(text.map(Into::into), BTreeSet::new(), None);
         let versions = [Some("А\n"), None, Some("А\n"), None].map(version);
         let texts = clean_file(&versions, &(0..4).map(law).collect::<Vec<_>>());
         let kept = Some("А\n".to_string());

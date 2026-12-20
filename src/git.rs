@@ -1,7 +1,9 @@
 //! Запись готовой истории в git-репозиторий.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use git2::build::CheckoutBuilder;
@@ -15,10 +17,14 @@ const MAIN: &str = "refs/heads/main";
 /// Бишкек, UTC+6, в минутах.
 const OFFSET: i32 = 6 * 60;
 
+/// Папка после коммита. Неизменившиеся папки у коммитов общие, иначе тысяча коммитов по
+/// двадцать тысяч файлов не поместилась бы в память.
 #[derive(Default, Clone)]
 struct Dir {
     files: BTreeMap<String, Oid>,
-    dirs: BTreeMap<String, Dir>,
+    dirs: BTreeMap<String, Rc<Dir>>,
+    /// Уже записанное дерево git.
+    tree: OnceCell<Oid>,
 }
 
 /// Строит историю с нуля и переставляет на неё `main`. Одинаковые данные дают те же самые
@@ -40,8 +46,10 @@ pub fn write(path: &Path, history: &History) -> Result<Oid> {
         let mut root = first.map_or_else(Dir::default, |p| written[*p].1.clone());
         for (dir_path, files) in &commit.dirs {
             let mut dir = &mut root;
+            dir.tree.take();
             for part in dir_path.split('/').filter(|p| !p.is_empty()) {
-                dir = dir.dirs.entry(part.to_string()).or_default();
+                dir = Rc::make_mut(dir.dirs.entry(part.to_string()).or_default());
+                dir.tree.take();
             }
             dir.files.clear();
             for (name, text) in files {
@@ -91,15 +99,26 @@ fn signature(person: &Person, time: &Time) -> Result<Signature<'static>> {
     Ok(Signature::new(&person.name, &person.email, time)?)
 }
 
+impl Dir {
+    fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.dirs.values().all(|dir| dir.is_empty())
+    }
+}
+
 fn write_tree(repo: &Repository, dir: &Dir) -> Result<Oid> {
+    if let Some(tree) = dir.tree.get() {
+        return Ok(*tree);
+    }
     let mut builder = repo.treebuilder(None)?;
     for (name, blob) in &dir.files {
         builder.insert(name, *blob, FileMode::Blob.into())?;
     }
-    for (name, child) in &dir.dirs {
+    // Папки отменённого кодекса в дереве быть не должно.
+    for (name, child) in dir.dirs.iter().filter(|(_, d)| !d.is_empty()) {
         builder.insert(name, write_tree(repo, child)?, FileMode::Tree.into())?;
     }
-    Ok(builder.write()?)
+    let tree = builder.write()?;
+    Ok(*dir.tree.get_or_init(|| tree))
 }
 
 #[cfg(test)]

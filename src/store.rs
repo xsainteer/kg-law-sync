@@ -29,7 +29,6 @@ pub struct StoredAct {
     pub code: String,
     pub name: String,
     pub number: Option<String>,
-    pub authority: Option<String>,
     pub raw_json: String,
 }
 
@@ -179,7 +178,7 @@ impl Store {
     /// Акты, у которых есть хотя бы один русский текст.
     pub async fn acts(&self) -> Result<Vec<StoredAct>> {
         Ok(sqlx::query_as(
-            "SELECT code, coalesce(name_ru, code) AS name, number, authority, raw_json
+            "SELECT code, coalesce(name_ru, code) AS name, number, raw_json
              FROM acts
              WHERE EXISTS (
                 SELECT 1 FROM editions e
@@ -326,10 +325,14 @@ impl Store {
 
 /// Дата из названия редакции: "14.11.2025 № 257" -> 2025-11-14.
 fn edition_date(e: &Edition) -> Result<NaiveDate> {
-    let text = e.name_rus.split_whitespace().next().unwrap_or_default();
-    // Разделители бывают любыми: "05/01/2006", "02,08,2018".
-    let text = text.replace(|c: char| !c.is_ascii_digit(), ".");
-    NaiveDate::parse_from_str(&text, "%d.%m.%Y")
+    // Вокруг чисел бывает что угодно: "05/01/2006", "02,08,2018", "02 .12.2024", "17.02.2003/".
+    let numbers: Vec<&str> = e
+        .name_rus
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|n| !n.is_empty())
+        .take(3)
+        .collect();
+    NaiveDate::parse_from_str(&numbers.join("."), "%d.%m.%Y")
         .with_context(|| format!("редакция {}: нет даты в названии {:?}", e.id, e.name_rus))
 }
 
@@ -434,7 +437,13 @@ mod tests {
 
     #[test]
     fn reads_edition_dates() {
-        for name in ["05.01.2006", "05/01/2006", "05,01,2006 № 1"] {
+        for name in [
+            "05.01.2006",
+            "05/01/2006",
+            "05,01,2006 № 1",
+            "05 .01.2006",
+            "05.01.2006/",
+        ] {
             let json = format!(r#"{{"id": 1, "editionCode": 10, "nameRus": "{name}"}}"#);
             let edition: Edition = serde_json::from_str(&json).unwrap();
             assert_eq!(edition_date(&edition).unwrap().to_string(), "2006-01-05");

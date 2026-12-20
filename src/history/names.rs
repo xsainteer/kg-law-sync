@@ -1,34 +1,59 @@
 //! Имена: папки и теги латиницей, авторы коммитов.
 
 use super::{ActHistory, Person};
+use crate::law::{Kind, Law};
 
 /// `trudovoy-kodeks-2004`
 pub fn version_tag(act: &ActHistory) -> String {
-    let year = act.editions[0].date.format("%Y");
+    let year = act.adopted.format("%Y");
     format!("{}-{year}", slug(&short_title(act)))
 }
 
-/// `Кодекс КР ... "Уголовный кодекс Кыргызской Республики"` -> «Уголовный кодекс».
+/// `Кодекс КР ... "Уголовный кодекс Кыргызской Республики"` -> «Уголовный кодекс»,
+/// `Кодекс КР ... "О неналоговых доходах"` -> «Кодекс о неналоговых доходах».
 pub fn short_title(act: &ActHistory) -> String {
-    let quoted = act
-        .name
-        .split_once(['"', '«'])
-        .map(|(_, rest)| rest.trim_end().trim_end_matches(['"', '»']));
-    let title = quoted.unwrap_or(&act.name);
+    let name = act.name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = match name.split_once(['"', '«']) {
+        Some((_, rest)) => rest
+            .rsplit_once(['"', '»'])
+            .map_or(rest, |(title, _)| title),
+        None => &name,
+    };
     // «Уголовный кодекс Кыргызской Республики от 1 октября 1997 года № 68»
     let title = match title.rsplit_once(" от ") {
-        Some((title, date)) if date.starts_with(|c: char| c.is_ascii_digit()) => title,
+        Some((title, date)) if date.trim_start().starts_with(|c: char| c.is_ascii_digit()) => title,
         _ => title,
     };
-    title
-        .trim_end_matches("Кыргызской Республики")
+    let mut title = title.to_string();
+    for country in [
+        "Кыргызской Республики",
+        "Киргизской ССР",
+        "Республики Кыргызстан",
+    ] {
+        title = title.replace(&format!(" {country}"), "");
+    }
+    let title = title
         .trim_end_matches(" КР")
-        .trim()
-        .to_string()
+        .replace(" Кодекс", " кодекс")
+        .replace(", Часть", " Часть")
+        .replace(" Часть", ", часть");
+    match title.strip_prefix("О") {
+        Some(rest) if rest.starts_with([' ', 'б']) => format!("Кодекс о{rest}"),
+        _ => title.trim().to_string(),
+    }
 }
 
+/// Одна папка — один кодекс, даже если новый назвали иначе.
 pub fn act_dir(act: &ActHistory) -> String {
-    format!("kg/kodeksy/{}", slug(&short_title(act)))
+    let title = short_title(act);
+    let title = match title.as_str() {
+        "Кодекс об административных правонарушениях"
+        | "Кодекс об административной ответственности"
+        | "Кодекс о нарушениях" => "Кодекс о правонарушениях",
+        "Кодекс о браке и семье" => "Семейный кодекс",
+        title => title,
+    };
+    format!("kg/kodeksy/{}", slug(title))
 }
 
 fn slug(text: &str) -> String {
@@ -80,7 +105,32 @@ fn transliterate(c: char) -> Option<&'static str> {
     })
 }
 
-pub const PARLIAMENT: &str = "Жогорку Кенеш Кыргызской Республики";
+const PARLIAMENT: &str = "Жогорку Кенеш Кыргызской Республики";
+
+/// Кто принял кодекс. Сайту здесь верить нельзя: у кодекса о выборах указано «Правительство»,
+/// у Налогового 1996 года — «Президент», у советских — «Прочие органы».
+pub fn adopting_body(act: &ActHistory) -> Person {
+    body(if act.is_soviet() {
+        "Верховный Совет Киргизской ССР"
+    } else {
+        PARLIAMENT
+    })
+}
+
+/// Кто внёс изменение и кто его подписал.
+pub fn amending_bodies(law: Law) -> (Person, Person) {
+    match law.kind {
+        Kind::Law => (body(PARLIAMENT), president()),
+        Kind::Decree => {
+            let government = body("Временное Правительство Кыргызской Республики");
+            (government.clone(), government)
+        }
+        Kind::Court => {
+            let court = body("Конституционный суд Кыргызской Республики");
+            (court.clone(), court)
+        }
+    }
+}
 
 /// Домен .invalid не может существовать, поэтому GitHub не привяжет коммиты к чужому аккаунту.
 pub fn body(name: &str) -> Person {

@@ -19,7 +19,11 @@ pub fn drop_status_edition(act: &mut ActHistory) {
             files.remove(README);
             files
         };
-        if articles(prev) == articles(last) {
+        let notices = last.text.notices.values().flatten();
+        let repealed = notices
+            .map(|n| n.to_lowercase())
+            .any(|n| n.starts_with("утратил силу"));
+        if repealed || articles(prev) == articles(last) {
             act.editions.pop();
         }
     }
@@ -36,12 +40,11 @@ pub fn repealed_by(act: &ActHistory) -> Option<Law> {
 /// Закон, которым создана каждая редакция: он есть в её пометках, но не было в прежних.
 pub fn edition_laws(act: &ActHistory, warnings: &mut Vec<String>) -> Result<Vec<Law>> {
     let mut laws: Vec<Law> = Vec::new();
+    // Показываем сразу все непонятные редакции акта, а не по одной за запуск.
+    let mut problems: Vec<String> = Vec::new();
     for (i, edition) in act.editions.iter().enumerate() {
         if i == 0 {
-            laws.push(Law {
-                date: edition.date,
-                number: act.number,
-            });
+            laws.push(Law::new(edition.date, act.number));
             continue;
         }
         let date = edition.date;
@@ -67,40 +70,152 @@ pub fn edition_laws(act: &ActHistory, warnings: &mut Vec<String>) -> Result<Vec<
             .find(|laws| !laws.is_empty())
             .unwrap_or_default();
         let law = match (named, mentioned.len()) {
-            (Some(number), _) => Law {
-                date: edition.date,
-                number,
-            },
+            (Some(number), _) => Law::new(edition.date, number),
             (None, 1..) => {
-                if mentioned.len() > 1 {
-                    warnings.push(format!("{where_}: законов за день несколько, взят первый"));
+                // В пометках бывают опечатки в номере, в списке связанных актов — нет.
+                let names = act.references.iter().map(|r| &r.name);
+                let related: BTreeSet<Law> = names.flat_map(|name| find_laws(name)).collect();
+                let confirmed: Vec<Law> = mentioned.intersection(&related).copied().collect();
+                if let [law] = confirmed[..] {
+                    law
+                } else {
+                    if mentioned.len() > 1 {
+                        warnings.push(format!("{where_}: законов за день несколько, взят первый"));
+                    }
+                    *mentioned.first().expect("длина проверена")
                 }
-                *mentioned.first().expect("длина проверена")
             }
             // Если закон не тронул русский текст, остаётся список связанных актов.
             (None, 0) => {
                 let names = act.references.iter().map(|r| &r.name);
                 let found: BTreeSet<Law> = names
-                    .filter(|name| name.starts_with("Закон"))
+                    .filter(|name| is_amending_act(name))
                     .filter_map(|name| find_laws(name).first().copied())
                     .filter(|law| law.date == date && !laws.contains(law))
                     .collect();
-                let Some(law) = found.first() else {
-                    bail!("{where_}: в пометках нет изменяющего закона за эту дату");
-                };
-                warnings.push(format!(
-                    "{where_}: закона нет в пометках, из связанных актов взят {law} (всего {})",
-                    found.len()
-                ));
-                *law
+                if let Some(law) = found.first() {
+                    warnings.push(format!(
+                        "{where_}: закона нет в пометках, из связанных актов взят {law} (всего {})",
+                        found.len()
+                    ));
+                    *law
+                } else if let Some(law) = new_in_notes(&act.editions[..=i], &laws) {
+                    warnings.push(format!(
+                        "{where_}: дата редакции неверна, по новой пометке это {law}"
+                    ));
+                    law
+                } else {
+                    problems.push(format!(
+                        "{where_}: в пометках нет изменяющего закона за эту дату"
+                    ));
+                    continue;
+                }
             }
         };
-        if laws.last().is_some_and(|prev| *prev >= law) {
-            bail!("{where_}: закон {law} не позже закона предыдущей редакции");
+        if laws.contains(&law) {
+            problems.push(format!("{where_}: закон {law} уже создал другую редакцию"));
+        }
+        // Редакции одного дня бывают переставлены местами.
+        if laws.last().is_some_and(|prev| *prev > law) {
+            if laws[0] >= law || laws.last().is_some_and(|prev| prev.date != law.date) {
+                problems.push(format!(
+                    "{where_}: закон {law} раньше закона предыдущей редакции"
+                ));
+            } else {
+                warnings.push(format!("{where_}: редакции одного дня переставлены"));
+            }
         }
         laws.push(law);
     }
+    if !problems.is_empty() {
+        bail!("{}", problems.join("\n"));
+    }
+    laws.sort();
     Ok(laws)
+}
+
+/// Не у каждого закона на сайте есть своя редакция: два закона одного дня дают одну, а иногда
+/// правка просто видна только в следующей. Такому закону добавляем редакцию с прежним текстом,
+/// а его изменения переносит в неё чистка — по пометкам под статьями.
+pub fn add_missing_editions(act: &mut ActHistory, laws: &mut Vec<Law>, warnings: &mut Vec<String>) {
+    let mut seen: BTreeSet<Law> = laws.iter().copied().collect();
+    seen.extend(article_laws(&act.editions[0]));
+    let mut missing: Vec<(Law, usize)> = Vec::new();
+    for i in 1..act.editions.len() {
+        let edition = &act.editions[i];
+        // В пометках под статьями бывают опечатки, поэтому закон должен быть и в шапке.
+        let listed: BTreeSet<Law> = edition
+            .text
+            .notes
+            .get(README)
+            .into_iter()
+            .flatten()
+            .chain(act.references.iter().map(|r| &r.name))
+            .flat_map(|note| find_laws(note))
+            .collect();
+        let next = laws.get(i + 1);
+        for law in article_laws(edition) {
+            let in_order = law > laws[i - 1] && next.is_none_or(|next| law < *next);
+            if seen.insert(law) && in_order && listed.contains(&law) {
+                missing.push((law, i));
+            }
+        }
+    }
+    for (law, source) in &missing {
+        let code = &act.code;
+        let name = &act.editions[*source].name;
+        warnings.push(format!(
+            "{code}: у закона {law} нет своей редакции, его изменения взяты из редакции {name}"
+        ));
+    }
+    let originals = act.editions.clone();
+    for (law, source) in missing {
+        let at = laws.partition_point(|other| *other < law);
+        let mut edition = originals[source].clone();
+        edition.date = law.date;
+        let notices = std::mem::take(&mut edition.text.notices);
+        edition.text = act.editions[at - 1].text.clone();
+        edition.text.notices = notices;
+        laws.insert(at, law);
+        act.editions.insert(at, edition);
+    }
+}
+
+/// Законы из пометок под статьями, без шапки акта.
+fn article_laws(edition: &EditionData) -> BTreeSet<Law> {
+    let notes = edition.text.notes.iter();
+    notes
+        .filter(|(name, _)| *name != README)
+        .flat_map(|(_, notes)| notes)
+        .flat_map(|note| find_laws(note))
+        .collect()
+}
+
+fn is_amending_act(name: &str) -> bool {
+    ["Закон", "Декрет", "Решение Конституционного суда", "Кодекс"]
+        .iter()
+        .any(|kind| name.starts_with(kind))
+}
+
+/// Единственный закон, который впервые упомянут в последней из редакций.
+fn new_in_notes(editions: &[EditionData], known: &[Law]) -> Option<Law> {
+    let mentioned = |e: &EditionData| -> BTreeSet<Law> {
+        let notes = e.text.notes.values().flatten();
+        notes.flat_map(|note| find_laws(note)).collect()
+    };
+    let (last, before) = editions.split_last()?;
+    let mut new = mentioned(last);
+    for edition in before {
+        for law in mentioned(edition) {
+            new.remove(&law);
+        }
+    }
+    let previous = known.last()?;
+    new.retain(|law| law > previous);
+    match new.len() {
+        1 => new.pop_first(),
+        _ => None,
+    }
 }
 
 /// Название закона без даты и номера; у самого кодекса — название акта.
@@ -118,5 +233,5 @@ pub fn law_title(act: &ActHistory, step: EditionRef, law: Law) -> Option<String>
 pub fn related(act: &ActHistory, law: Law) -> Option<&RelatedAct> {
     act.references
         .iter()
-        .find(|r| r.name.starts_with("Закон") && find_laws(&r.name).first() == Some(&law))
+        .find(|r| is_amending_act(&r.name) && find_laws(&r.name).first() == Some(&law))
 }

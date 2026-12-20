@@ -9,6 +9,7 @@ mod http;
 mod initiators;
 mod kenesh;
 mod law;
+mod parallel;
 mod store;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,14 +17,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use chrono::TimeDelta;
 use clap::{Parser, Subcommand};
 
 use crate::api::{CbdClient, Document, Edition};
-use crate::convert::{Converted, README, convert};
+use crate::convert::{Converted, NoArticles, README, convert, is_empty};
 use crate::history::{ActHistory, EditionData, RelatedAct};
 use crate::http::Blocked;
 use crate::kenesh::KeneshClient;
-use crate::store::{SavedText, Store, StoredAct, bishkek_today};
+use crate::store::{SavedText, Store, StoredAct, StoredEdition, bishkek_today};
 
 #[derive(Parser)]
 #[command(version, about = "Законы Кыргызстана: cbd.minjust.gov.kg -> Markdown")]
@@ -242,9 +244,7 @@ async fn convert_act(store: &Store, code: &str, out: &Path) -> Result<()> {
     println!("{}", act.name);
 
     let mut previous: Option<Converted> = None;
-    for e in &editions {
-        let converted =
-            convert(&e.html).with_context(|| format!("редакция {} ({})", e.id, e.name))?;
+    for (e, converted) in convert_editions(editions)? {
         let dir = out.join(format!("{:03}_{}", e.edition_code, e.id));
         write_files(&dir, &converted.files).await?;
 
@@ -262,6 +262,36 @@ async fn convert_act(store: &Store, code: &str, out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Пустые редакции пропускаются: текст их закона виден в следующей. Предупреждение, которое уже
+/// было у предыдущей редакции, не повторяется.
+fn convert_editions(editions: Vec<StoredEdition>) -> Result<Vec<(StoredEdition, Converted)>> {
+    let converted = parallel::map(editions, |e| {
+        let text = if is_empty(&e.html) {
+            None
+        } else {
+            Some(convert(&e.html))
+        };
+        (e, text)
+    });
+    let mut texts = Vec::with_capacity(converted.len());
+    let mut seen: Vec<String> = Vec::new();
+    for (e, text) in converted {
+        let Some(text) = text else {
+            println!(
+                "! редакция {} ({}) на сайте пустая, пропущена",
+                e.id, e.name
+            );
+            continue;
+        };
+        let mut text = text.with_context(|| format!("редакция {} ({})", e.id, e.name))?;
+        let all = text.warnings.clone();
+        text.warnings.retain(|warning| !seen.contains(warning));
+        seen = all;
+        texts.push((e, text));
+    }
+    Ok(texts)
+}
+
 fn find_act(acts: Vec<StoredAct>, code: &str) -> Result<StoredAct> {
     acts.into_iter()
         .find(|a| a.code == code)
@@ -270,7 +300,8 @@ fn find_act(acts: Vec<StoredAct>, code: &str) -> Result<StoredAct> {
 
 /// Список проектов качается целиком: их статусы меняются. Карточки — только для наших законов.
 async fn fetch_initiators(store: &Store, client: &KeneshClient) -> Result<()> {
-    let laws = history::law_titles(&load_histories(store, &[]).await?)?;
+    let plan = history::plan(load_histories(store, &[]).await?)?;
+    let laws = history::law_titles(&plan);
 
     let mut count = 0;
     for page in 0.. {
@@ -303,10 +334,11 @@ async fn fetch_initiators(store: &Store, client: &KeneshClient) -> Result<()> {
 }
 
 async fn print_initiators(store: &Store) -> Result<()> {
-    let laws = history::law_titles(&load_histories(store, &[]).await?)?;
+    let plan = history::plan(load_histories(store, &[]).await?)?;
+    let laws = history::law_titles(&plan);
     let found = initiators::find(&laws, &store.bills().await?, &store.votes().await?)?;
     for law in &laws {
-        println!("Закон {}", law.law);
+        println!("{}", law.law.title());
         println!(
             "  {}",
             law.title.as_deref().unwrap_or("название неизвестно")
@@ -340,17 +372,25 @@ async fn load_histories(store: &Store, codes: &[String]) -> Result<Vec<ActHistor
 
     let mut histories = Vec::new();
     for act in acts {
-        histories.push(load_history(store, act).await?);
+        let code = act.code.clone();
+        match load_history(store, act).await {
+            Ok(history) => histories.push(history),
+            // Названный явно акт пропускать нельзя, а среди всех скачанных бывают и не кодексы.
+            Err(err) if codes.is_empty() && err.is::<NoArticles>() => {
+                println!("! {code} пропущен: {err:#}");
+            }
+            Err(err) => return Err(err),
+        }
     }
     Ok(histories)
 }
 
 async fn build(store: &Store, codes: &[String], out: &Path) -> Result<()> {
-    let histories = load_histories(store, codes).await?;
-    let laws = history::law_titles(&histories)?;
+    let plan = history::plan(load_histories(store, codes).await?)?;
+    let laws = history::law_titles(&plan);
     let initiatives = initiators::find(&laws, &store.bills().await?, &store.votes().await?)?;
     // «Сегодня» — по Бишкеку: от него зависит, какие законы уже вступили в силу.
-    let history = history::build(&histories, &initiatives, bishkek_today())?;
+    let history = history::build(&plan, &initiatives, bishkek_today())?;
     for warning in &history.warnings {
         println!("! {warning}");
     }
@@ -366,9 +406,9 @@ async fn build(store: &Store, codes: &[String], out: &Path) -> Result<()> {
 async fn load_history(store: &Store, act: StoredAct) -> Result<ActHistory> {
     let code = act.code;
     let mut editions = Vec::new();
-    for e in store.editions_with_text(&code, "ru").await? {
-        let text =
-            convert(&e.html).with_context(|| format!("{code}, редакция {} ({})", e.id, e.name))?;
+    let stored = store.editions_with_text(&code, "ru").await?;
+    let saved = stored.len();
+    for (e, text) in convert_editions(stored).with_context(|| code.clone())? {
         for warning in &text.warnings {
             println!("! {code}, редакция {}: {warning}", e.name);
         }
@@ -382,24 +422,36 @@ async fn load_history(store: &Store, act: StoredAct) -> Result<ActHistory> {
     let document: Document = serde_json::from_str(&act.raw_json)
         .with_context(|| format!("не разобрал карточку {code}"))?;
     // Пропуск редакции приписал бы её изменения следующему закону.
-    if editions.len() != document.editions.len() {
+    if saved != document.editions.len() {
         bail!(
             "{code}: скачано редакций {} из {}, сначала: kg-law-sync fetch {code}",
-            editions.len(),
+            saved,
             document.editions.len()
         );
+    }
+    let Some(first) = editions.first_mut() else {
+        bail!("{code}: все редакции на сайте пустые");
+    };
+    let adopted = first.date;
+    let text_as_of = first.text.as_of().filter(|date| *date > adopted);
+    if let Some(as_of) = text_as_of {
+        first.date = as_of;
+    }
+    if let [first, second, ..] = &mut editions[..]
+        && first.date >= second.date
+    {
+        first.date = second.date - TimeDelta::days(1);
     }
     let seen_in_force = store.laws_seen_in_force().await?;
     let references = document.document_references.into_iter();
     Ok(ActHistory {
-        number: act
-            .number
-            .as_deref()
-            .and_then(|n| n.trim().parse().ok())
-            .with_context(|| format!("{code}: непонятный номер акта {:?}", act.number))?,
-        authority: act
-            .authority
-            .with_context(|| format!("{code}: не указан принявший орган"))?,
+        // У кодексов Киргизской ССР номера нет.
+        number: act.number.as_deref().map_or(Ok(0), |n| {
+            let n = n.trim().parse();
+            n.with_context(|| format!("{code}: непонятный номер акта {:?}", act.number))
+        })?,
+        adopted,
+        text_as_of,
         name: act.name,
         editions,
         references: references

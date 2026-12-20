@@ -16,6 +16,18 @@ use html::{Block, Content};
 
 pub const README: &str = "README.md";
 
+/// Акт не разделён на статьи: ратификация, указ, кодекс этики.
+#[derive(Debug)]
+pub struct NoArticles;
+
+impl fmt::Display for NoArticles {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("в тексте не нашлось ни одной статьи")
+    }
+}
+
+impl std::error::Error for NoArticles {}
+
 /// Имя файла -> абзацы, относящиеся к нему.
 pub type Remarks = BTreeMap<String, Vec<String>>;
 
@@ -36,6 +48,15 @@ pub struct Converted {
     pub warnings: Vec<String>,
 }
 
+impl Converted {
+    /// «(По состоянию на 1 июля 1996 года)» в шапке кодексов Киргизской ССР.
+    pub fn as_of(&self) -> Option<NaiveDate> {
+        static AS_OF: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\(по состоянию на ([^)]*)\)").unwrap());
+        find_date(&AS_OF.captures(self.files.get(README)?)?[1])
+    }
+}
+
 /// `statya-071-1.md` -> «71¹», `prilozhenie-1.md` -> «приложение 1».
 pub fn file_label(name: &str) -> String {
     let stem = name.trim_end_matches(".md");
@@ -52,7 +73,7 @@ pub fn file_label(name: &str) -> String {
 }
 
 /// Номер статьи: `71` или `71¹` (на сайте пишут и `71-1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ArticleNumber {
     main: u32,
     sub: Option<u32>,
@@ -135,6 +156,12 @@ enum Place {
     Appendix,
 }
 
+/// На сайте бывают пустые редакции: страница есть, а текста в ней нет.
+pub fn is_empty(source: &str) -> bool {
+    // Пустая страница Word — несколько сотен байт; большие ради этого не разбираем.
+    source.len() < 5000 && html::parse(source).blocks.is_empty()
+}
+
 pub fn convert(source: &str) -> Result<Converted> {
     let parsed = html::parse(source);
     let mut blocks =
@@ -146,16 +173,45 @@ pub fn convert(source: &str) -> Result<Converted> {
         act.warnings
             .push(format!("картинок в тексте: {}", parsed.images - 1));
     }
-    // Пропуск или повтор номера почти всегда значит, что заголовок статьи не узнан.
-    for pair in act.articles.windows(2) {
-        let (prev, next) = (pair[0].number, pair[1].number);
-        if !next.follows(prev) {
-            act.warnings
-                .push(format!("после статьи {prev} идёт статья {next}"));
-        }
-    }
+    check_articles(&mut act);
     check_chapters(&mut act);
     Ok(render(act))
+}
+
+/// Пропуск или повтор номера почти всегда значит, что заголовок статьи не узнан. Исключение —
+/// «(Глава утратила силу ...)»: её статей в тексте уже нет.
+fn check_articles(act: &mut Act) {
+    let mut previous: Option<ArticleNumber> = None;
+    let mut chapter_repealed = false;
+    for item in &act.toc {
+        match item {
+            TocItem::Heading(_, title) => {
+                let title = title.to_lowercase();
+                chapter_repealed |= title.contains("утратила силу") || title.contains("исключена");
+            }
+            TocItem::Text(block) => chapter_repealed |= is_chapter_repeal(block.text()),
+            TocItem::Article(index) => {
+                let number = act.articles[*index].number;
+                if let Some(prev) = previous
+                    && !number.follows(prev)
+                    && !(chapter_repealed && number > prev)
+                {
+                    act.warnings
+                        .push(format!("после статьи {prev} идёт статья {number}"));
+                }
+                previous = Some(number);
+                chapter_repealed = false;
+            }
+        }
+    }
+}
+
+/// «(Глава утратила силу в соответствии с Законом ...)»
+fn is_chapter_repeal(text: &str) -> bool {
+    static REPEAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\(?(глава|раздел|параграф)?\s*(утратил|исключен)").unwrap()
+    });
+    REPEAL.is_match(text)
 }
 
 /// Нумерация глав сквозная; пропуск значит, что заголовок главы не узнан и остался
@@ -208,8 +264,9 @@ fn split_blocks(blocks: Vec<Block>, glued: &Regex, when: fn(&Block) -> bool) -> 
 
 /// Отрезает пометку «(В редакции Закона ...)», стоящую в конце абзаца после текста нормы.
 fn cut_trailing_note(block: &mut Block) -> Option<String> {
-    static TRAILING: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)\s*(\(в редакции закон[^)]*\)\s*\.?)$").unwrap());
+    static TRAILING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\s*((?i:\(в редакции закон)[^)]*\)\s*\.?|\(?\s*В редакции Закон[^()]*\d{4}[^()]*\)?)$").unwrap()
+    });
     let Content::Text(text) = &mut block.content else {
         return None;
     };
@@ -231,25 +288,59 @@ fn split_note_and_comment(blocks: Vec<Block>) -> Vec<Block> {
     split_blocks(blocks, &GLUED, |_| true)
 }
 
-/// В старых редакциях перед текстом стоит оглавление. Его первый раздел встречается до первой
-/// статьи дважды; такое оглавление не нужно, README строит своё.
+/// В старых редакциях перед текстом стоит оглавление, иногда вместе со статьями. Его первый
+/// раздел встречается до первой статьи дважды; такое оглавление не нужно, README строит своё.
 fn drop_source_toc(blocks: &mut Vec<Block>) {
-    static FIRST_SECTION: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^(общая часть )?раздел i(\W|$)").unwrap());
-    let first_article = blocks
-        .iter()
-        .position(|b| article_heading(b.text()).is_some())
-        .unwrap_or(blocks.len());
-    let sections: Vec<usize> = (0..first_article)
-        .filter(|&i| FIRST_SECTION.is_match(blocks[i].text()))
+    static SECTION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^(?:общая часть )?раздел ([ivxlc]+)(?:\W|$)").unwrap());
+    let first_article = first_article(blocks);
+    let sections: Vec<(usize, String)> = (0..first_article)
+        .filter_map(|i| {
+            let caps = SECTION.captures(blocks[i].text())?;
+            Some((i, caps[1].to_lowercase()))
+        })
         .collect();
-    if let [toc, mut body] = sections[..] {
+    let Some((toc, number)) = sections.first() else {
+        return;
+    };
+    let parts: Vec<usize> = (0..first_article)
+        .filter(|&i| blocks[i].text() == "ОБЩАЯ ЧАСТЬ")
+        .collect();
+    if let [toc, body] = parts[..]
+        && sections.iter().all(|(i, _)| (toc..body).contains(i))
+    {
+        blocks.drain(toc..body);
+        return;
+    }
+    let same: Vec<usize> = sections
+        .iter()
+        .filter(|(_, n)| n == number)
+        .map(|(i, _)| *i)
+        .collect();
+    if let [_, mut body] = same[..] {
         // В оглавлении «ОБЩАЯ ЧАСТЬ РАЗДЕЛ I» одним абзацем, в тексте — двумя.
-        if blocks[body - 1].text() == "ОБЩАЯ ЧАСТЬ" && blocks[toc].text().starts_with("ОБЩАЯ")
+        if blocks[body - 1].text() == "ОБЩАЯ ЧАСТЬ" && blocks[*toc].text().starts_with("ОБЩАЯ")
         {
             body -= 1;
         }
-        blocks.drain(toc..body);
+        blocks.drain(*toc..body);
+    }
+}
+
+/// Где начинается первая статья текста, а не оглавления: там заголовки статей идут подряд.
+fn first_article(blocks: &[Block]) -> usize {
+    let articles: Vec<(usize, ArticleNumber)> = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| Some((i, article_heading(b.text())?.0)))
+        .collect();
+    let Some((first, number)) = articles.first() else {
+        return blocks.len();
+    };
+    let repeat = articles.iter().skip(1).position(|(_, n)| n == number);
+    match repeat.map(|i| i + 1) {
+        Some(i) if i > 1 && i * 3 > articles[i].0 - first => articles[i].0,
+        _ => *first,
     }
 }
 
@@ -257,8 +348,19 @@ fn split(blocks: Vec<Block>) -> Result<Act> {
     let mut act = Act::default();
     let mut place = Place::Preamble;
     let mut in_reference = false;
+    // Абзацев подряд вне статьи: словарь терминов в конце кодекса — одно предупреждение.
+    let mut outside = 0;
+    let headings: Vec<Option<ArticleNumber>> = blocks
+        .iter()
+        .map(|b| Some(article_heading(b.text())?.0))
+        .collect();
 
-    for mut block in blocks {
+    let remarks: Vec<bool> = blocks
+        .iter()
+        .map(|b| remark_kind(b.text()).is_some())
+        .collect();
+
+    for (index, mut block) in blocks.into_iter().enumerate() {
         let trailing_note = cut_trailing_note(&mut block);
         let text = block.text();
         let file = match place {
@@ -311,8 +413,15 @@ fn split(blocks: Vec<Block>) -> Result<Act> {
         if place == Place::Article && is_signature_start(&block) {
             place = Place::Signature;
         }
+        // Нежирную «Глава 41 Общие положения» узнаём по статье сразу после неё.
+        let before_article = headings
+            .iter()
+            .zip(&remarks)
+            .skip(index + 1)
+            .find(|(_, remark)| !**remark)
+            .is_some_and(|(heading, _)| heading.is_some());
         if matches!(place, Place::Preamble | Place::Heading | Place::Article) {
-            if let Some(level) = heading_level(&block) {
+            if let Some(level) = heading_level(&block, before_article || place == Place::Heading) {
                 // «Глава 4» бывает набрана дважды подряд.
                 if let Some(TocItem::Heading(_, title)) = act.toc.last()
                     && title == text
@@ -323,12 +432,24 @@ fn split(blocks: Vec<Block>) -> Result<Act> {
                 place = Place::Heading;
                 continue;
             }
-            if let Some((number, title)) = article_heading(text) {
+            let previous = act.articles.last().map(|a| a.number);
+            if let Some((number, title)) =
+                article_heading(text).or_else(|| undotted_heading(text, previous?))
+            {
                 // Заголовки почти всегда жирные, но не во всех редакциях; нежирный узнаём
-                // по тому, что его номер продолжает нумерацию.
+                // по тому, что его номер продолжает нумерацию. Исключённых глав в тексте нет,
+                // поэтому пропуск номеров допустим, если дальше нумерация идёт подряд.
+                let next = headings[index + 1..].iter().flatten().next();
+                let goes_on = next.is_some_and(|next| next.follows(number) || *next == number);
                 let expected = match act.articles.last() {
-                    Some(prev) => number.follows(prev.number),
-                    None => number.main == 1,
+                    Some(prev) =>
+                    // Вставленная глава (статьи 233-1 — 233-19) стоит не по порядку.
+                    {
+                        number.follows(prev.number)
+                            || place == Place::Heading
+                            || (goes_on && number > prev.number)
+                    }
+                    None => number.main == 1 || goes_on,
                 };
                 if block.bold || expected {
                     // «Статья 425. Исключена в редакции Закона ...»
@@ -345,6 +466,7 @@ fn split(blocks: Vec<Block>) -> Result<Act> {
                         body: Vec::new(),
                     });
                     place = Place::Article;
+                    outside = 0;
                     continue;
                 }
                 act.warnings
@@ -356,16 +478,25 @@ fn split(blocks: Vec<Block>) -> Result<Act> {
             Place::Preamble => act.preamble.push(block),
             Place::Heading => {
                 // Название раздела или главы часто продолжается в следующем абзаце.
-                if (block.centered || block.bold)
-                    && let Some(TocItem::Heading(_, title)) = act.toc.last_mut()
+                if let Some(TocItem::Heading(_, title)) = act.toc.last_mut()
+                    && (block.centered || block.bold || (before_article && is_bare_chapter(title)))
                 {
                     // «РАЗДЕЛ I» + «УГОЛОВНЫЙ ЗАКОН» -> «РАЗДЕЛ I. УГОЛОВНЫЙ ЗАКОН»
                     let is_bare = title.split(' ').count() == 2 && !title.ends_with('.');
                     title.push_str(if is_bare { ". " } else { " " });
                     title.push_str(text);
                 } else {
-                    act.warnings
-                        .push(format!("текст вне статьи: {}", shorten(text)));
+                    // Примечание ко всей главе и отметка о её исключении стоят на своём месте.
+                    if !text.starts_with("Примечание")
+                        && !is_chapter_repeal(text)
+                        && !before_article
+                    {
+                        outside += 1;
+                        if outside == 1 {
+                            act.warnings
+                                .push(format!("текст вне статьи: {}", shorten(text)));
+                        }
+                    }
                     act.toc.push(TocItem::Text(block));
                 }
             }
@@ -383,7 +514,7 @@ fn split(blocks: Vec<Block>) -> Result<Act> {
         }
     }
     if act.articles.is_empty() {
-        bail!("в тексте не нашлось ни одной статьи");
+        bail!(NoArticles);
     }
     Ok(act)
 }
@@ -399,6 +530,7 @@ fn merge_broken_remarks(blocks: Vec<Block>) -> Vec<Block> {
             && let Content::Text(prev_text) = &mut prev.content
             && let Content::Text(text) = &block.content
             && ((block.italic && is_open_notice(prev_text, text))
+                || is_open_repeal(prev_text, text)
                 || (OPEN_NOTE.is_match(prev_text) && !starts_heading(text)))
         {
             prev_text.push(' ');
@@ -432,10 +564,16 @@ fn is_bare_notice(text: &str) -> bool {
     NOTICE.is_match(text)
 }
 
+/// «УТРАТИЛ СИЛУ» и «в соответствии с Законом ...» двумя абзацами.
+fn is_open_repeal(notice: &str, next: &str) -> bool {
+    matches!(notice, "УТРАТИЛ СИЛУ" | "УТРАЧИВАЕТ СИЛУ") && next.starts_with(char::is_lowercase)
+}
+
 /// «Внимание!» отдельным абзацем или перечисление: «...с 1 января 2026 года;» «изменения, ...».
 fn is_open_notice(notice: &str, next: &str) -> bool {
     notice == "Внимание!"
-        || (notice.starts_with("Внимание!") && next.starts_with(char::is_lowercase))
+        || ((notice.starts_with("Внимание!") || notice.starts_with("Изменения, внесенные"))
+            && next.starts_with(char::is_lowercase))
 }
 
 enum Remark {
@@ -463,7 +601,7 @@ fn is_law_list(text: &str) -> bool {
 fn is_court_practice(text: &str) -> bool {
     static PRACTICE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"^Об?\s.*см\. также (Постановление|Положение)|^См\. (комментарий к|также Закон)",
+            r"^Об?\s.*\s[Сс]м\. (также )?([Пп]остановление|Положение)|^См\. (комментарий к|также )|^См\.:$",
         )
         .unwrap()
     });
@@ -483,12 +621,18 @@ fn is_repealed_title(title: &str) -> bool {
 }
 
 fn remark_kind(text: &str) -> Option<Remark> {
-    static REPEAL: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)\(([^()]*\s)?(утрати|исключен).*закон").unwrap());
+    static REPEAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\(([^()]*\s)?(утрати|исключен).*(закон|декрет)").unwrap()
+    });
     static AMENDMENT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?ix)^\(.*(в\ редакции|введен[аоы]?|дополнен[аоы]?)\s.*закон.*\)[.,]?$
-            |^\(в\ редакции\ закон[^)]*$",
+            r"(?ix)^\(.*(в\ редакции|введен[аоы]?|дополнен[аоы]?|в\ новой\ редакции)\s.*
+                (закон|декрет|решени\S*\ конституционного).*\)[.,]?$
+            |^\(в\ редакции\ закон[^)]*$
+            # Скобку забыли: «В редакции Закона КР от ... №168)».
+            |^\(?\s*в\ редакции\ закон[^()]*\d{4}[^()]*\)?$
+            # Закон дописали после скобки: «(В редакции Закона ... №73) 1 февраля 2006 года №32».
+            |^\(в\ редакции\ закон[^)]*\)[\s,]*(от\s*)?(\d{1,2}\s[а-я]+\s\d{4}[^()]*)?$",
         )
         .unwrap()
     });
@@ -519,15 +663,25 @@ fn is_signature_start(block: &Block) -> bool {
         || (block.italic && PUBLISHED.is_match(block.text()))
 }
 
-fn heading_level(block: &Block) -> Option<Level> {
+/// «Глава 10-1» без названия: оно в следующем абзаце.
+fn is_bare_chapter(text: &str) -> bool {
+    static BARE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?i:глава)\s+\d+(-\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹]+)?\.?$").unwrap());
+    BARE.is_match(text)
+}
+
+fn heading_level(block: &Block, among_headings: bool) -> Option<Level> {
     // Обычно заголовки по центру, но «Глава 24. ...» бывает и просто жирной.
     static NUMBERED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^(глава|раздел|подраздел)\s+[\dIVXLC]+\.?(\s|$)").unwrap()
+        Regex::new(r"(?i)^(глава|раздел|подраздел)\s+([\dIVXLC]+(-\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹]+)?|перв|втор|трет|четверт|пят)\p{L}*(\.|\s|$)").unwrap()
     });
     if matches!(block.text(), "ОБЩАЯ ЧАСТЬ" | "ОСОБЕННАЯ ЧАСТЬ") {
         return Some(Level::Part);
     }
-    if !block.centered && !(block.bold && NUMBERED.is_match(block.text())) {
+    if !block.centered
+        && !((block.bold || among_headings) && NUMBERED.is_match(block.text()))
+        && !is_bare_chapter(block.text())
+    {
         return None;
     }
     let upper = block.text().to_uppercase();
@@ -541,6 +695,16 @@ fn heading_level(block: &Block) -> Option<Level> {
         _ if upper.ends_with(" ЧАСТЬ") && upper.split(' ').count() == 2 => Some(Level::Part),
         _ => None,
     }
+}
+
+/// «Статья 27-1 Подсудность ...»: точку забыли. Так начинается и обычный текст, поэтому только
+/// если номер продолжает нумерацию.
+fn undotted_heading(text: &str, previous: ArticleNumber) -> Option<(ArticleNumber, String)> {
+    static UNDOTTED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(Статья\s*\d+(?:-\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹]+)?)\s+(\p{Lu}\p{Ll}.*)$").unwrap()
+    });
+    let caps = UNDOTTED.captures(text)?;
+    article_heading(&format!("{}. {}", &caps[1], &caps[2])).filter(|(n, _)| n.follows(previous))
 }
 
 /// Якоря `<a name=st_N>` есть не у всех статей, поэтому статьи узнаём по заголовку.
@@ -575,11 +739,24 @@ fn render(act: Act) -> Converted {
         if text.contains("В редакции Закон") {
             warnings.push(format!("{name}: пометка о редакции осталась в тексте"));
         }
-        if files.insert(name.clone(), text).is_some() {
-            warnings.push(format!(
-                "{name}: статья встретилась дважды, первая потеряна"
-            ));
+        // Сайт иногда оставляет рядом старый и новый текст статьи; выбирать между ними нельзя.
+        let Some(first) = files.get_mut(&name) else {
+            files.insert(name, text);
+            continue;
+        };
+        let title_only = |text: &str| text.trim_end().lines().count() == 1;
+        if *first == text || title_only(&text) {
+            continue;
         }
+        if title_only(first) {
+            *first = text;
+            continue;
+        }
+        warnings.push(format!(
+            "{name}: статья стоит в тексте дважды, оставлены обе"
+        ));
+        first.push('\n');
+        first.push_str(&text);
     }
     for (i, appendix) in act.appendices.iter().enumerate() {
         let title = markdown::escape(&appendix.title);
@@ -736,6 +913,37 @@ mod tests {
         assert_eq!(converted.files[README].matches("РАЗДЕЛ I").count(), 1);
         assert_eq!(converted.adopted, NaiveDate::from_ymd_opt(2004, 5, 25));
         assert!(converted.warnings.is_empty());
+    }
+
+    /// Оглавление со статьями, пропуск номеров, глава не по порядку, забытая точка и повтор статьи.
+    #[test]
+    fn reads_unusual_numbering() {
+        let source = "<p>КОДЕКС<p>РАЗДЕЛ I. ОБЩИЕ<p>Статья 1. А<p>Статья 2. Б<p>Статья 4. В\
+                      <p>РАЗДЕЛ I. ОБЩИЕ<p>Статья 1. А<p>Один.<p>Статья 2. Б<p>Два.\
+                      <p align=center>Глава 2. (Утратила силу в соответствии с Законом)\
+                      <p>Статья 4. В<p>Четыре.<p>Статья 5. Г<p>Пять.\
+                      <p>Глава 1-1<p>Вставка<p>Статья 2-1. Д<p>А.<p>Статья 2-2 Еще<p>Б.\
+                      <p>Статья 6. Ж<p>Шесть.<p><b>Статья 6. Ж</b><p>Снова.";
+        let converted = convert(source).unwrap();
+        let names: Vec<&str> = converted.files.keys().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "README.md",
+                "statya-001.md",
+                "statya-002-1.md",
+                "statya-002-2.md",
+                "statya-002.md",
+                "statya-004.md",
+                "statya-005.md",
+                "statya-006.md"
+            ]
+        );
+        assert_eq!(
+            converted.files["statya-006.md"],
+            "# Статья 6. Ж\n\nШесть.\n\n# Статья 6. Ж\n\nСнова.\n"
+        );
+        assert!(converted.files[README].contains("Глава 1-1. Вставка"));
     }
 
     #[test]

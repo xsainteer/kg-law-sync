@@ -235,10 +235,7 @@ mod tests {
 
     fn law(date: &str, number: u32, title: &str, code: &str) -> LawTitle {
         LawTitle {
-            law: Law {
-                date: date.parse().unwrap(),
-                number,
-            },
+            law: Law::new(date.parse().unwrap(), number),
             title: Some(title.into()),
             codes: vec![code.into()],
         }
