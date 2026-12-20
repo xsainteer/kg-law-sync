@@ -54,10 +54,15 @@ jobs:
 
       - name: Скачать новое и собрать историю
         id: update
+        shell: bash
         env:
           FORCE: ${{ inputs.force && '--force' || '' }}
         run: |
-          target/release/kg-law-sync update $FORCE
+          if ! target/release/kg-law-sync update $FORCE 2>&1 | tee update.log; then
+            # Причина видна на странице запуска без чтения журнала.
+            echo "::error title=Обновление остановлено::$(tail -n 1 update.log)"
+            exit 1
+          fi
           old=$(git -C data/laws rev-parse origin/main)
           new=$(git -C data/laws rev-parse main)
           echo "old=$old" >> "$GITHUB_OUTPUT"
