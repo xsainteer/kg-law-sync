@@ -51,6 +51,9 @@ enum Command {
         /// Скачать все акты из каталога (сначала нужна команда catalog)
         #[arg(long, conflicts_with_all = ["code", "refresh", "list"])]
         all: bool,
+        /// Вместе с --all: только акты, код которых начинается так. 3- — кодексы, 4- — законы
+        #[arg(long, requires = "all", default_value = "")]
+        prefix: String,
         /// Язык: ru или kg
         #[arg(long, default_value = "ru", value_parser = ["ru", "kg"])]
         lang: String,
@@ -95,6 +98,7 @@ async fn main() -> Result<()> {
         Command::Fetch {
             code,
             all,
+            prefix,
             lang,
             pause,
             refresh,
@@ -102,7 +106,7 @@ async fn main() -> Result<()> {
         } => {
             let client = CbdClient::new(Duration::from_secs(pause))?;
             let Some(code) = code.filter(|_| !all) else {
-                return fetch_all(&store, &client, &lang).await;
+                return fetch_all(&store, &client, &lang, &prefix).await;
             };
             if list {
                 list_editions(&store, &client, &code, &lang).await
@@ -137,13 +141,14 @@ async fn catalog(store: &Store, client: &CbdClient) -> Result<()> {
 }
 
 /// Сломанный акт пропускаем, но если ошибки идут подряд, дело, скорее всего, в сайте.
-async fn fetch_all(store: &Store, client: &CbdClient, lang: &str) -> Result<()> {
+async fn fetch_all(store: &Store, client: &CbdClient, lang: &str, prefix: &str) -> Result<()> {
     const MAX_FAILURES_IN_ROW: usize = 5;
     let (acts, _) = store.catalog_size().await?;
     if acts == 0 {
         bail!("каталог пуст, сначала: kg-law-sync catalog");
     }
-    let codes = store.acts_to_fetch(lang).await?;
+    let mut codes = store.acts_to_fetch(lang).await?;
+    codes.retain(|code| code.starts_with(prefix));
     let mut failed: Vec<&str> = Vec::new();
     let mut in_row = 0;
     for (i, code) in codes.iter().enumerate() {
