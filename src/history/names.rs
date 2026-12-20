@@ -1,5 +1,6 @@
 //! Имена: папки и теги латиницей, авторы коммитов.
 
+use super::exceptions::current_title;
 use super::{ActHistory, Person};
 use crate::law::{Kind, Law};
 
@@ -38,7 +39,7 @@ pub fn short_title(act: &ActHistory) -> String {
         .replace(", Часть", " Часть")
         .replace(" Часть", ", часть");
     match title.strip_prefix("О") {
-        Some(rest) if rest.starts_with([' ', 'б']) => format!("Кодекс о{rest}"),
+        Some(rest) if rest.starts_with([' ', 'б']) => format!("{} о{rest}", act.kind.title),
         _ => title.trim().to_string(),
     }
 }
@@ -46,14 +47,7 @@ pub fn short_title(act: &ActHistory) -> String {
 /// Одна папка — один кодекс, даже если новый назвали иначе.
 pub fn act_dir(act: &ActHistory) -> String {
     let title = short_title(act);
-    let title = match title.as_str() {
-        "Кодекс об административных правонарушениях"
-        | "Кодекс об административной ответственности"
-        | "Кодекс о нарушениях" => "Кодекс о правонарушениях",
-        "Кодекс о браке и семье" => "Семейный кодекс",
-        title => title,
-    };
-    format!("kg/kodeksy/{}", slug(title))
+    format!("kg/{}/{}", act.kind.folder, slug(current_title(&title)))
 }
 
 fn slug(text: &str) -> String {
@@ -105,7 +99,7 @@ fn transliterate(c: char) -> Option<&'static str> {
     })
 }
 
-const PARLIAMENT: &str = "Жогорку Кенеш Кыргызской Республики";
+pub const PARLIAMENT: &str = "Жогорку Кенеш Кыргызской Республики";
 
 /// Кто принял кодекс. Сайту здесь верить нельзя: у кодекса о выборах указано «Правительство»,
 /// у Налогового 1996 года — «Президент», у советских — «Прочие органы».
@@ -113,7 +107,7 @@ pub fn adopting_body(act: &ActHistory) -> Person {
     body(if act.is_soviet() {
         "Верховный Совет Киргизской ССР"
     } else {
-        PARLIAMENT
+        act.kind.adopted_by
     })
 }
 

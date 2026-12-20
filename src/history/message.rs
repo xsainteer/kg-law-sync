@@ -67,9 +67,10 @@ pub fn law_message(
         paragraphs.push(if successor.in_branch {
             format!(
                 "Ещё не вступил в силу, поэтому лежит в ветке {}.\n\
-                 До {} действует прежний кодекс {}.",
+                 До {} действует {} {}.",
                 version_tag(&acts[successor.act]),
                 successor.date.format("%d.%m.%Y"),
+                acts[*old].kind.previous,
                 base_law(&acts[*old])
             )
         } else {
@@ -150,11 +151,11 @@ fn code_title(act: &ActHistory) -> String {
     } else {
         "КР"
     };
-    format!("Кодекс {country} {}", base_law(act))
+    format!("{} {country} {}", act.kind.title, base_law(act))
 }
 
 fn replacement(old: &ActHistory, new: &ActHistory, successor: &Successor) -> String {
-    let mut text = format!("Заменяет прежний кодекс {}", base_law(old));
+    let mut text = format!("Заменяет {} {}", old.kind.previous, base_law(old));
     // Иногда прежний кодекс отменён самим новым кодексом, а не отдельным законом.
     if let Some(repeal) = successor.repealed_by.filter(|law| *law != base_law(new)) {
         text.push_str(&format!(", утративший силу по Закону КР {repeal}"));
@@ -168,9 +169,10 @@ fn replacement(old: &ActHistory, new: &ActHistory, successor: &Successor) -> Str
 pub fn tag_message(old: &ActHistory, reason: &str) -> String {
     format!(
         "{}: последняя версия\n\n{}.\n{reason}\n\n\
-         Тег указывает на последний коммит перед этим, сам коммит может быть о другом кодексе.\n",
+         Тег указывает на последний коммит перед этим, сам коммит может быть {}.\n",
         short_title(old),
-        code_title(old)
+        code_title(old),
+        old.kind.about_another
     )
 }
 
@@ -182,8 +184,8 @@ pub fn replaced_reason(new: &ActHistory, in_force: Option<NaiveDate>) -> String 
     format!("Заменён: {} ({}){term}.", code_title(new), short_title(new))
 }
 
-pub fn repealed_reason(law: Law) -> String {
-    format!("Отменён, нового кодекса вместо него нет: {}.", law.title())
+pub fn repealed_reason(act: &ActHistory, law: Law) -> String {
+    format!("Отменён, {}: {}.", act.kind.no_successor, law.title())
 }
 
 /// Новый кодекс вступил в силу: его ветка вливается в `main`.

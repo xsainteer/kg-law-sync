@@ -8,7 +8,9 @@
 //! Новый кодекс заменяет прежний одним коммитом. Если прежний продолжали менять и после
 //! подписания нового, новый лежит в своей ветке и вливается в `main`, когда вступит в силу.
 
+mod exceptions;
 mod in_force;
+pub mod kind;
 mod laws;
 mod message;
 mod names;
@@ -16,7 +18,7 @@ mod names;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 
 use crate::cleanup::clean;
 use crate::convert::{Converted, README};
@@ -24,6 +26,7 @@ use crate::initiators::{Initiative, LawTitle};
 use crate::law::Law;
 use crate::parallel;
 use in_force::{InForce, Pending, code_in_force, in_force, released_on};
+use kind::ActKind;
 use laws::{add_missing_editions, drop_status_edition, edition_laws, law_title, repealed_by};
 use message::{
     law_message, merge_message, release_message, repealed_reason, replaced_reason, tag_message,
@@ -32,6 +35,7 @@ use names::{act_dir, adopting_body, amending_bodies, president, robot, short_tit
 
 #[derive(Clone)]
 pub struct ActHistory {
+    pub kind: &'static ActKind,
     /// Код на сайте: 3-38.
     pub code: String,
     /// Полное название: `Кодекс КР от 28 октября 2021 года № 127 "Уголовный кодекс ..."`.
@@ -51,6 +55,28 @@ pub struct ActHistory {
 impl ActHistory {
     fn is_soviet(&self) -> bool {
         self.name.contains("ССР")
+    }
+
+    /// Исправляет дату первой редакции: текст советских кодексов на сайте намного новее самих
+    /// актов, а история должна идти по порядку.
+    pub fn date_first_text(&mut self) {
+        let [first, rest @ ..] = &mut self.editions[..] else {
+            return;
+        };
+        self.text_as_of = first.text.as_of().filter(|date| *date > self.adopted);
+        if let Some(as_of) = self.text_as_of {
+            first.date = as_of;
+        }
+        if let Some(second) = rest.first()
+            && first.date >= second.date
+        {
+            let date = second.date - TimeDelta::days(1);
+            first.text.warnings.push(format!(
+                "дата {} не раньше следующей редакции, взята {date}",
+                first.date
+            ));
+            first.date = date;
+        }
     }
 }
 
@@ -242,7 +268,7 @@ pub fn plan(mut acts: Vec<ActHistory>) -> Result<Plan> {
             }
             if changed_since(end) {
                 warnings.push(format!(
-                    "{}: отброшены изменения, сделанные после замены кодекса",
+                    "{}: отброшены изменения, сделанные после замены",
                     acts[a].code
                 ));
             }
@@ -432,7 +458,7 @@ impl<'a> Writer<'a> {
             .filter(|step| self.plan.is_repeal(*step))
             .collect();
         for step in &repealed {
-            self.retire(step.act, law.date, &repealed_reason(law));
+            self.retire(step.act, law.date, &repealed_reason(&acts[step.act], law));
         }
         let message = law_message(
             acts,
@@ -450,7 +476,7 @@ impl<'a> Writer<'a> {
             None => amending_bodies(law),
         };
         let commit = Commit {
-            when: law.date.and_time(NaiveTime::MIN) + chrono::TimeDelta::hours(12),
+            when: law.date.and_time(NaiveTime::MIN) + TimeDelta::hours(12),
             author,
             committer,
             message,
@@ -630,6 +656,7 @@ mod tests {
     fn act(code: &str, title: &str, number: u32, editions: &[(&str, &str)]) -> ActHistory {
         ActHistory {
             code: code.into(),
+            kind: &kind::CODE,
             name: format!("Кодекс КР № {number} \"{title} Кыргызской Республики\""),
             number,
             adopted: day(editions[0].0),
@@ -828,6 +855,26 @@ mod tests {
         assert_eq!(history.main, 2);
         assert_eq!(history.branches["ugolovnyy-kodeks-2017"], 1);
         assert!(history.tags.is_empty());
+    }
+
+    #[test]
+    fn dates_first_text_before_the_second() {
+        let text = "<p>КОДЕКС<p>(По состоянию на 1 июля 1996 года)<p><b>Статья 1. А</b><p>Текст.";
+        let dated = |second: &str| {
+            let mut act = act(
+                "3-1",
+                "Уголовный кодекс",
+                0,
+                &[("1960-12-29", text), (second, text)],
+            );
+            act.date_first_text();
+            let first = &act.editions[0];
+            (act.text_as_of, first.date, first.text.warnings.len())
+        };
+        let as_of = day("1996-07-01");
+        assert_eq!(dated("1997-01-01"), (Some(as_of), as_of, 0));
+        // Следующая редакция не может быть раньше первой.
+        assert_eq!(dated("1996-05-01"), (Some(as_of), day("1996-04-30"), 1));
     }
 
     /// Правка нового кодекса вступает в силу в один день с ним: сначала слияние.

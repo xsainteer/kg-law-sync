@@ -7,8 +7,8 @@ use std::sync::LazyLock;
 use chrono::NaiveDate;
 use regex::Regex;
 
-use super::ActHistory;
 use super::laws::related;
+use super::{ActHistory, exceptions};
 use crate::convert::{Converted, README};
 use crate::law::{Law, find_date, find_laws};
 
@@ -86,9 +86,8 @@ pub fn in_force(
 pub fn code_in_force(act: &ActHistory) -> Option<NaiveDate> {
     static TERM: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)вводится в действие[^)]*?\sс\s+(\d[^)]*)").unwrap());
-    // В шапке Налогового кодекса 2008 года срока нет, он в статье 1 закона № 231 от 17.10.2008.
-    if act.code == "3-40" {
-        return NaiveDate::from_ymd_opt(2009, 1, 1);
+    if let Some(date) = exceptions::in_force(&act.code) {
+        return Some(date);
     }
     let readme = act.editions[0].text.files.get(README)?;
     find_date(&TERM.captures(readme)?[1])
