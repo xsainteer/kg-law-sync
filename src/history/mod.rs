@@ -185,9 +185,6 @@ pub fn build(
     let schedule = schedule(plan, today, &mut warnings);
 
     let mut writer = Writer::new(plan, initiatives, schedule.pending);
-    if let Some((date, _)) = schedule.events.first() {
-        writer.push(None, readme_commit(*date));
-    }
     for (date, event) in schedule.events {
         match event {
             Event::Law(law) => writer.law(law),
@@ -594,21 +591,6 @@ fn changes(act: &ActHistory, edition: usize) -> Changes {
     result
 }
 
-fn readme_commit(date: NaiveDate) -> Commit {
-    let readme = include_str!("../laws_readme.md").replace("\r\n", "\n");
-    Commit {
-        when: date.and_time(NaiveTime::MIN),
-        author: robot(),
-        committer: robot(),
-        message: "Описание репозитория\n".to_string(),
-        parents: Vec::new(),
-        dirs: BTreeMap::from([(
-            String::new(),
-            BTreeMap::from([(README.to_string(), readme)]),
-        )]),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,7 +664,6 @@ mod tests {
             commits.iter().map(subject).collect()
         };
         let expected = [
-            "Описание репозитория",
             "Кодекс КР от 10 января 2025 года № 5: Уголовный кодекс",
             "Кодекс КР от 10 января 2025 года № 6: Трудовой кодекс",
             "Закон КР от 1 марта 2025 года № 7: изменения в Уголовный кодекс, Трудовой кодекс",
@@ -690,7 +671,7 @@ mod tests {
             "Вступил в силу Закон КР от 1 марта 2025 года № 7",
         ];
         assert_eq!(subjects("2025-07-01"), expected);
-        assert_eq!(subjects("2025-06-30"), expected[..5]);
+        assert_eq!(subjects("2025-06-30"), expected[..4]);
 
         let commits = build(&acts, &BTreeMap::new(), day("2025-07-01"))
             .unwrap()
@@ -700,17 +681,17 @@ mod tests {
         };
         let header = "---\npending:\n  - law: Закон КР от 1 марта 2025 года № 7\n    \
                       in_force: 2025-07-01\n---\n\n# Статья 1. А\n\nНовый.\n";
-        assert_eq!(article(3, "statya-001.md"), header);
+        assert_eq!(article(2, "statya-001.md"), header);
         // Закон № 8 пометку о законе № 7 не снимает и сам действует сразу.
-        assert_eq!(article(4, "statya-001.md"), header);
-        assert!(article(4, "statya-002.md").starts_with("# Статья 2"));
-        assert_eq!(article(5, "statya-001.md"), "# Статья 1. А\n\nНовый.\n");
-        assert_eq!(commits[5].dirs.len(), 2);
+        assert_eq!(article(3, "statya-001.md"), header);
+        assert!(article(3, "statya-002.md").starts_with("# Статья 2"));
+        assert_eq!(article(4, "statya-001.md"), "# Статья 1. А\n\nНовый.\n");
+        assert_eq!(commits[4].dirs.len(), 2);
 
-        assert_eq!(commits[3].author.email, "zhogorku-kenesh@laws.invalid");
-        assert_eq!(commits[3].committer.email, "prezident@laws.invalid");
-        assert!(commits[3].message.contains("Изменено: статья 1\n"));
-        assert!(commits[3].message.contains("\nIn-force: 2025-07-01\n"));
+        assert_eq!(commits[2].author.email, "zhogorku-kenesh@laws.invalid");
+        assert_eq!(commits[2].committer.email, "prezident@laws.invalid");
+        assert!(commits[2].message.contains("Изменено: статья 1\n"));
+        assert!(commits[2].message.contains("\nIn-force: 2025-07-01\n"));
     }
 
     /// Баннера нет, только статус на сайте. Его смена добавляет коммит, а прежние не меняет.
@@ -733,12 +714,12 @@ mod tests {
             history.commits.iter().map(text).collect::<Vec<_>>()
         };
         let before = commits(false, None);
-        assert!(before[2].contains("срок на сайте не указан"));
+        assert!(before[1].contains("срок на сайте не указан"));
         let after = commits(true, Some(day("2025-04-05")));
-        assert_eq!(after[..3], before[..]);
-        assert_eq!(after.len(), 4);
-        assert!(after[3].contains("2025-04-05"));
-        assert!(!after[3].contains("pending"));
+        assert_eq!(after[..2], before[..]);
+        assert_eq!(after.len(), 3);
+        assert!(after[2].contains("2025-04-05"));
+        assert!(!after[2].contains("pending"));
     }
 
     /// Новый кодекс с тем же названием занимает папку прежнего одним коммитом.
@@ -767,12 +748,12 @@ mod tests {
         ];
         let history = build(&acts, &BTreeMap::new(), day("2025-07-01")).unwrap();
         assert!(history.warnings.is_empty());
-        assert_eq!(history.commits.len(), 4);
+        assert_eq!(history.commits.len(), 3);
         assert_eq!(
             history.tags,
-            BTreeMap::from([("trudovoy-kodeks-2004".to_string(), 2)])
+            BTreeMap::from([("trudovoy-kodeks-2004".to_string(), 1)])
         );
-        let last = &history.commits[3];
+        let last = &history.commits[2];
         let files: Vec<&String> = last.dirs["kg/kodeksy/trudovoy-kodeks"].keys().collect();
         assert_eq!(files, ["README.md", "statya-001.md"]);
         assert!(last.message.contains(
@@ -807,23 +788,23 @@ mod tests {
         let history = build(&acts, &BTreeMap::new(), day("2025-07-01")).unwrap();
         assert!(history.warnings.is_empty(), "{:?}", history.warnings);
         let parents: Vec<&[usize]> = history.commits.iter().map(|c| &c.parents[..]).collect();
-        // Описание, старый кодекс, новый в ветке, правка старого, слияние.
-        let expected: [&[usize]; 5] = [&[], &[0], &[1], &[1], &[3, 2]];
+        // Старый кодекс, новый в ветке, правка старого, слияние.
+        let expected: [&[usize]; 4] = [&[], &[0], &[0], &[2, 1]];
         assert_eq!(parents, expected);
-        assert_eq!(history.main, 4);
+        assert_eq!(history.main, 3);
         assert!(history.branches.is_empty());
-        assert_eq!(history.tags["ugolovnyy-kodeks-1997"], 3);
+        assert_eq!(history.tags["ugolovnyy-kodeks-1997"], 2);
         let dir = "kg/kodeksy/ugolovnyy-kodeks";
-        assert_eq!(history.commits[4].dirs[dir], history.commits[2].dirs[dir]);
+        assert_eq!(history.commits[3].dirs[dir], history.commits[1].dirs[dir]);
         insta::assert_snapshot!(
-            [2, 4]
+            [1, 3]
                 .map(|i| history.commits[i].message.as_str())
                 .join("-----\n")
         );
 
         let history = build(&acts, &BTreeMap::new(), day("2018-12-31")).unwrap();
-        assert_eq!(history.main, 3);
-        assert_eq!(history.branches["ugolovnyy-kodeks-2017"], 2);
+        assert_eq!(history.main, 2);
+        assert_eq!(history.branches["ugolovnyy-kodeks-2017"], 1);
         assert!(history.tags.is_empty());
     }
 
@@ -873,11 +854,11 @@ mod tests {
         let editions = [("2025-01-10", old), ("2025-04-02", new)];
         let acts = [act("3-1", "Уголовный кодекс", 5, &editions)];
         let history = build(&acts, &BTreeMap::new(), day("2025-07-01")).unwrap();
-        assert_eq!(history.commits.len(), 4);
+        assert_eq!(history.commits.len(), 3);
         let message = |i: usize| history.commits[i].message.as_str();
-        assert!(message(2).starts_with("Закон КР от 1 марта 2025 года № 7:"));
-        assert!(message(2).contains("Изменено: статья 1\n"));
-        assert!(message(3).contains("Изменено: статья 2\n"));
+        assert!(message(1).starts_with("Закон КР от 1 марта 2025 года № 7:"));
+        assert!(message(1).contains("Изменено: статья 1\n"));
+        assert!(message(2).contains("Изменено: статья 2\n"));
     }
 
     /// Кодекс отменён, нового вместо него нет: папка исчезает, последняя версия остаётся в теге.
@@ -889,15 +870,15 @@ mod tests {
         let editions = [("1999-05-29", old), ("2011-07-02", &repealed)];
         let acts = [act("3-4", "О выборах в", 39, &editions)];
         let history = build(&acts, &BTreeMap::new(), day("2025-07-01")).unwrap();
-        assert_eq!(history.commits.len(), 3);
-        let last = &history.commits[2];
+        assert_eq!(history.commits.len(), 2);
+        let last = &history.commits[1];
         assert!(last.dirs["kg/kodeksy/kodeks-o-vyborakh-v"].is_empty());
         assert!(
             last.message.starts_with(
                 "Закон КР от 2 июля 2011 года № 68: утратил силу Кодекс о выборах в\n"
             )
         );
-        assert_eq!(history.tags["kodeks-o-vyborakh-v-1999"], 1);
+        assert_eq!(history.tags["kodeks-o-vyborakh-v-1999"], 0);
     }
 
     #[test]
