@@ -408,6 +408,25 @@ fn subscript(c: char) -> char {
         .unwrap_or(c)
 }
 
+/// Делит абзац на две группы регулярного выражения.
+pub fn split_blocks(blocks: Vec<Block>, glued: &Regex, when: fn(&Block) -> bool) -> Vec<Block> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match glued.captures(block.text()) {
+            Some(caps) if when(&block) => {
+                for part in [&caps[1], &caps[2]] {
+                    out.push(Block {
+                        content: Content::Text(part.to_string()),
+                        ..block
+                    });
+                }
+            }
+            _ => out.push(block),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
