@@ -55,7 +55,12 @@ pub struct ActHistory {
 
 impl ActHistory {
     fn is_soviet(&self) -> bool {
+        // «КОНСТИТУЦИЯ КИРГИЗСКОЙ СОВЕТСКОЙ СОЦИАЛИСТИЧЕСКОЙ РЕСПУБЛИКИ»
         self.name.contains("ССР")
+            || self
+                .name
+                .to_lowercase()
+                .contains("советской социалистической")
     }
 
     /// Исправляет дату первой редакции: текст советских кодексов на сайте намного новее самих

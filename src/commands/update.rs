@@ -16,6 +16,10 @@ use crate::store::{Store, bishkek_today};
 
 const LANG: &str = "ru";
 
+/// Все Конституции: Киргизской ССР 1978 года, 1993, 2010 и 2021 годов. Отменённые после
+/// первого скачивания не обновляются, как и прежние кодексы.
+const CONSTITUTIONS: [&str; 4] = ["1-4", "1-1", "1-3", "1-2"];
+
 pub async fn update(
     store: &Store,
     cbd: &CbdClient,
@@ -30,6 +34,12 @@ pub async fn update(
     }
     for code in &codes {
         fetch(store, cbd, code, LANG, false).await?;
+    }
+    for code in CONSTITUTIONS {
+        if !store.has_act(code).await? {
+            println!("Нет в базе: {code}");
+            fetch(store, cbd, code, LANG, false).await?;
+        }
     }
     fetch_new_codes(store, cbd).await?;
     // Без имён история верна, поэтому сбой kenesh.kg новые законы не задерживает.

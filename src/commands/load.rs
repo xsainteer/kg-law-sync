@@ -66,7 +66,7 @@ async fn load_history(store: &Store, act: StoredAct) -> Result<ActHistory> {
     let seen_in_force = store.laws_seen_in_force().await?;
     let references = document.document_references.into_iter();
     let mut history = ActHistory {
-        kind: &kind::CODE,
+        kind: kind::of(&code),
         // У кодексов Киргизской ССР номера нет.
         number: act.number.as_deref().map_or(Ok(0), |n| {
             let n = n.trim().parse();

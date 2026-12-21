@@ -1,6 +1,6 @@
 //! Имена: папки и теги латиницей, авторы коммитов.
 
-use super::exceptions::current_title;
+use super::exceptions::{self, current_title};
 use super::{ActHistory, Person};
 use crate::law::{Kind, Law};
 
@@ -13,6 +13,9 @@ pub fn version_tag(act: &ActHistory) -> String {
 /// `Кодекс КР ... "Уголовный кодекс Кыргызской Республики"` -> «Уголовный кодекс»,
 /// `Кодекс КР ... "О неналоговых доходах"` -> «Кодекс о неналоговых доходах».
 pub fn short_title(act: &ActHistory) -> String {
+    if act.kind.single {
+        return act.kind.title.to_string();
+    }
     let name = act.name.split_whitespace().collect::<Vec<_>>().join(" ");
     let title = match name.split_once(['"', '«']) {
         Some((_, rest)) => rest
@@ -46,6 +49,9 @@ pub fn short_title(act: &ActHistory) -> String {
 
 /// Одна папка — один кодекс, даже если новый назвали иначе.
 pub fn act_dir(act: &ActHistory) -> String {
+    if act.kind.single {
+        return format!("kg/{}", act.kind.folder);
+    }
     let title = short_title(act);
     format!("kg/{}/{}", act.kind.folder, slug(current_title(&title)))
 }
@@ -100,6 +106,7 @@ fn transliterate(c: char) -> Option<&'static str> {
 }
 
 pub const PARLIAMENT: &str = "Жогорку Кенеш Кыргызской Республики";
+pub const REFERENDUM: &str = "Референдум (всенародное голосование)";
 
 /// Кто принял кодекс. Сайту здесь верить нельзя: у кодекса о выборах указано «Правительство»,
 /// у Налогового 1996 года — «Президент», у советских — «Прочие органы».
@@ -107,13 +114,14 @@ pub fn adopting_body(act: &ActHistory) -> Person {
     body(if act.is_soviet() {
         "Верховный Совет Киргизской ССР"
     } else {
-        act.kind.adopted_by
+        exceptions::adopted_by(&act.code).unwrap_or(act.kind.adopted_by)
     })
 }
 
 /// Кто внёс изменение и кто его подписал.
 pub fn amending_bodies(law: Law) -> (Person, Person) {
     match law.kind {
+        Kind::Law if exceptions::referendum(law).is_some() => (body(REFERENDUM), president()),
         Kind::Law => (body(PARLIAMENT), president()),
         Kind::Decree => {
             let government = body("Временное Правительство Кыргызской Республики");

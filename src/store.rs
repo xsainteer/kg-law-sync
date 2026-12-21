@@ -196,6 +196,15 @@ impl Store {
         Ok(sqlx::query_scalar(query).fetch_all(&self.pool).await?)
     }
 
+    pub async fn has_act(&self, code: &str) -> Result<bool> {
+        let query = "SELECT count(*) FROM acts WHERE code = ?";
+        let count: i64 = sqlx::query_scalar(query)
+            .bind(code)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count > 0)
+    }
+
     /// 50 для `3-50`.
     pub async fn last_code_number(&self) -> Result<Option<i64>> {
         let query = "SELECT max(CAST(substr(code, 3) AS INTEGER)) FROM acts WHERE code LIKE '3-%'";

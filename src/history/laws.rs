@@ -9,11 +9,11 @@ use crate::convert::README;
 use crate::law::{Law, find_laws};
 
 /// У отменённого кодекса последняя редакция бывает помечена датой отменившего закона, хотя
-/// тот старше прежних правок. Меняется в ней только баннер «УТРАТИЛ СИЛУ».
+/// тот старше прежних правок. Меняется в ней только баннер «УТРАТИЛ СИЛУ». У Конституций
+/// такая редакция идёт по порядку, но статьи в ней те же: отмену покажет замена новой
+/// Конституцией. Кодекс, отменённый без замены, удаляет как раз эта редакция, её оставляем.
 pub fn drop_status_edition(act: &mut ActHistory) {
-    if let [.., prev, last] = &act.editions[..]
-        && last.date < prev.date
-    {
+    if let [.., prev, last] = &act.editions[..] {
         let articles = |e: &EditionData| {
             let mut files = e.text.files.clone();
             files.remove(README);
@@ -22,8 +22,10 @@ pub fn drop_status_edition(act: &mut ActHistory) {
         let notices = last.text.notices.values().flatten();
         let repealed = notices
             .map(|n| n.to_lowercase())
-            .any(|n| n.starts_with("утратил силу"));
-        if repealed || articles(prev) == articles(last) {
+            .any(|n| n.starts_with("утратил силу") || n.starts_with("утратила силу"));
+        let same = articles(prev) == articles(last);
+        let out_of_order = last.date < prev.date && (repealed || same);
+        if out_of_order || (act.kind.single && repealed && same) {
             act.editions.pop();
         }
     }
@@ -99,6 +101,10 @@ pub fn edition_laws(act: &ActHistory, warnings: &mut Vec<String>) -> Result<Vec<
                         found.len()
                     ));
                     *law
+                } else if let Some(law) = in_header(edition, date) {
+                    // «изложена в Законе ... от 15 января 2007 года № 2»: Конституцию излагали
+                    // заново целиком, и пометки под статьями не ставили.
+                    law
                 } else if let Some(law) = new_in_notes(&act.editions[..=i], &laws) {
                     warnings.push(format!(
                         "{where_}: дата редакции неверна, по новой пометке это {law}"
@@ -178,6 +184,19 @@ pub fn add_missing_editions(act: &mut ActHistory, laws: &mut Vec<Law>, warnings:
         edition.text.notices = notices;
         laws.insert(at, law);
         act.editions.insert(at, edition);
+    }
+}
+
+/// Единственный закон с датой редакции в шапке её текста.
+fn in_header(edition: &EditionData, date: chrono::NaiveDate) -> Option<Law> {
+    let header = edition.text.files.get(README)?;
+    let laws: BTreeSet<Law> = find_laws(header)
+        .into_iter()
+        .filter(|law| law.date == date)
+        .collect();
+    match laws.len() {
+        1 => laws.first().copied(),
+        _ => None,
     }
 }
 

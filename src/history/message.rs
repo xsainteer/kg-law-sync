@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 
 use chrono::NaiveDate;
 
+use super::exceptions;
 use super::in_force::{InForce, Pending};
+use super::kind::capitalized;
 use super::laws::related;
 use super::names::{short_title, version_tag};
 use super::{ActHistory, EditionRef, Successor, changes};
@@ -29,11 +31,16 @@ pub fn law_message(
     let base = base.join(", ");
     let base_act = editions.iter().find(|s| s.is_base()).map(|s| &acts[s.act]);
     let subject = match base_act {
+        Some(act) if act.kind.single => code_title(act),
         Some(act) => format!("{}: {base}", code_title(act)),
         None => {
             let names = |gone: bool| -> String {
                 let names = editions.iter().filter(|s| repealed.contains(s) == gone);
-                let names: Vec<String> = names.map(|s| short_title(&acts[s.act])).collect();
+                let name = |act: &ActHistory| match (gone, act.kind.words.title_acc) {
+                    (false, Some(title)) => title.to_string(),
+                    _ => short_title(act),
+                };
+                let names: Vec<String> = names.map(|s| name(&acts[s.act])).collect();
                 names.join(", ")
             };
             let parts = [("изменения в", names(false)), ("утратил силу", names(true))];
@@ -47,6 +54,18 @@ pub fn law_message(
     };
 
     let mut paragraphs = vec![subject];
+    if let Some(day) = exceptions::referendum(law) {
+        // Сама Конституция — «принята», закон о её изменении — «принят».
+        let ending = if base_act.is_some_and(|act| act.kind.single) {
+            "а"
+        } else {
+            ""
+        };
+        paragraphs.push(format!(
+            "Принят{ending} референдумом (всенародным голосованием) {}.",
+            russian_date(day)
+        ));
+    }
     if let Some(act) = base_act
         && act.adopted != law.date
     {
@@ -70,7 +89,7 @@ pub fn law_message(
                  До {} действует {} {}.",
                 version_tag(&acts[successor.act]),
                 successor.date.format("%d.%m.%Y"),
-                acts[*old].kind.previous,
+                acts[*old].kind.words.previous,
                 base_law(&acts[*old])
             )
         } else {
@@ -80,9 +99,11 @@ pub fn law_message(
     for step in repealed {
         let act = &acts[step.act];
         paragraphs.push(format!(
-            "{} {} удалён, его последняя версия — тег {}.",
+            "{} {} {}, {} последняя версия — тег {}.",
             short_title(act),
             base_law(act),
+            act.kind.words.removed,
+            act.kind.words.it,
             version_tag(act)
         ));
     }
@@ -154,14 +175,29 @@ fn code_title(act: &ActHistory) -> String {
     format!("{} {country} {}", act.kind.title, base_law(act))
 }
 
+/// «Кодекс КР от 2 февраля 2017 года № 19 (Уголовный кодекс)»; у Конституции название уже
+/// в начале.
+fn full_title(act: &ActHistory) -> String {
+    if act.kind.single {
+        code_title(act)
+    } else {
+        format!("{} ({})", code_title(act), short_title(act))
+    }
+}
+
 fn replacement(old: &ActHistory, new: &ActHistory, successor: &Successor) -> String {
-    let mut text = format!("Заменяет {} {}", old.kind.previous, base_law(old));
+    let words = &old.kind.words;
+    let mut text = format!("Заменяет {} {}", words.previous_acc, base_law(old));
     // Иногда прежний кодекс отменён самим новым кодексом, а не отдельным законом.
     if let Some(repeal) = successor.repealed_by.filter(|law| *law != base_law(new)) {
-        text.push_str(&format!(", утративший силу по Закону КР {repeal}"));
+        let participle = words.repealed_participle;
+        text.push_str(&format!(", {participle} силу по Закону КР {repeal}"));
     }
     let tag = version_tag(old);
-    format!("{text}.\nЕго последняя версия — тег {tag}.")
+    format!(
+        "{text}.\n{} последняя версия — тег {tag}.",
+        capitalized(words.it)
+    )
 }
 
 /// Тег стоит на последнем коммите перед отменой кодекса, а тот обычно о другом законе. Без
@@ -181,34 +217,62 @@ pub fn replaced_reason(new: &ActHistory, in_force: Option<NaiveDate>) -> String 
     let term = in_force.map_or_else(String::new, |date| {
         format!(", действует с {}", russian_date(date))
     });
-    format!("Заменён: {} ({}){term}.", code_title(new), short_title(new))
+    format!(
+        "{}: {}{term}.",
+        capitalized(new.kind.words.replaced),
+        full_title(new)
+    )
 }
 
 pub fn repealed_reason(act: &ActHistory, law: Law) -> String {
-    format!("Отменён, {}: {}.", act.kind.no_successor, law.title())
+    format!(
+        "{}, {}: {}.",
+        capitalized(act.kind.words.repealed),
+        act.kind.no_successor,
+        law.title()
+    )
 }
 
 /// Прежний кодекс удаляется отдельным коммитом перед новым: иначе git считает новый текст
 /// правкой старого, и `git blame` приписывает совпадающие строки, даже пустые, прежнему кодексу.
 pub fn removal_message(old: &ActHistory, new: &ActHistory, in_branch: bool) -> String {
+    let words = &old.kind.words;
     let place = if in_branch {
         format!(
-            "Из ветки {} удалён {} {}: ",
+            "Из ветки {} {} {} {}: ",
             version_tag(new),
-            old.kind.previous,
+            words.removed,
+            words.previous,
             base_law(old)
         )
     } else {
-        format!("Удалён {} {}: ", old.kind.previous, base_law(old))
+        format!(
+            "{} {} {}: ",
+            capitalized(words.removed),
+            words.previous,
+            base_law(old)
+        )
+    };
+    let place = if old.kind.single {
+        place.trim_end_matches(": ").to_string()
+    } else {
+        place
     };
     format!(
         "{place}{}\n\n\
-         Его заменяет {} ({}), следующим коммитом. Удаление вынесено в отдельный коммит, \
-         чтобы `git blame` нового кодекса не приписывал прежнему совпадающие строки.\n\
-         Последняя версия прежнего кодекса — тег {}.\n",
-        short_title(old),
-        code_title(new),
-        short_title(new),
+         {} заменяет {}, следующим коммитом. Удаление вынесено в отдельный коммит, \
+         чтобы `git blame` {} не приписывал {} совпадающие строки.\n\
+         Последняя версия {} — тег {}.\n",
+        if old.kind.single {
+            String::new()
+        } else {
+            short_title(old)
+        },
+        capitalized(words.it),
+        full_title(new),
+        new.kind.words.new_gen,
+        words.previous_dat,
+        words.previous_gen,
         version_tag(old)
     )
 }

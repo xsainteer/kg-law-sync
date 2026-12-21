@@ -51,9 +51,10 @@ pub enum Level {
 }
 
 /// Якоря `<a name=st_N>` есть не у всех статей, поэтому статьи узнаём по заголовку.
+/// У статей Конституций 1993 и 2021 годов названий нет: абзац — одно «Статья 1».
 pub fn article_heading(text: &str) -> Option<(ArticleNumber, String)> {
     static HEADING: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^Статья\s*(\d+)\s?(?:-(\d+)|([⁰¹²³⁴⁵⁶⁷⁸⁹]+))?\s*\.\s*(.*)$").unwrap()
+        Regex::new(r"^Статья\s*(\d+)\s?(?:-(\d+)|([⁰¹²³⁴⁵⁶⁷⁸⁹]+))?(?:\s*\.\s*(.*)|\s*)$").unwrap()
     });
     static DOT_BEFORE_SUB: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(Статья\s*\d+)\.-(\d+)\.?\s").unwrap());
@@ -69,7 +70,7 @@ pub fn article_heading(text: &str) -> Option<(ArticleNumber, String)> {
         main: caps[1].parse().ok()?,
         sub,
     };
-    Some((number, caps[4].to_string()))
+    Some((number, caps.get(4).map_or("", |t| t.as_str()).to_string()))
 }
 
 /// «Статья 27-1 Подсудность ...»: точку забыли. Так начинается и обычный текст, поэтому только
@@ -221,5 +222,6 @@ mod tests {
         assert_eq!(number("Статья 240¹. А").as_deref(), Some("statya-240-1.md"));
         assert_eq!(number("Статья 291.А").as_deref(), Some("statya-291.md"));
         assert_eq!(number("Статья 5 настоящего Кодекса"), None);
+        assert_eq!(number("Статья 12").as_deref(), Some("statya-012.md"));
     }
 }

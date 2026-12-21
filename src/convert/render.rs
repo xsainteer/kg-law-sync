@@ -43,9 +43,14 @@ pub fn render(act: Act) -> Converted {
 
     // README: секции, разделённые пустой строкой.
     let mut sections = Vec::new();
-    // Раньше названия бывают дата и строка «КОДЕКС КЫРГЫЗСКОЙ РЕСПУБЛИКИ».
+    // Раньше названия бывают дата и строка «КОДЕКС КЫРГЫЗСКОЙ РЕСПУБЛИКИ», у Конституций —
+    // «Принята референдумом ...».
     let mut preamble = act.preamble;
-    if let Some(title) = preamble.iter().position(|b| b.text().contains(" КОДЕКС")) {
+    let is_title = |(i, b): &(usize, &Block)| {
+        b.text().contains(" КОДЕКС")
+            || (*i < 3 && b.text().to_uppercase().starts_with("КОНСТИТУЦИЯ"))
+    };
+    if let Some((title, _)) = preamble.iter().enumerate().find(is_title) {
         preamble[..=title].rotate_right(1);
     }
     if let Some((title, intro)) = preamble.split_first() {
@@ -118,6 +123,9 @@ fn page(title: &str, body: &[Block]) -> String {
 
 /// Номер всегда верхним индексом, хотя на сайте `71-1` и `71¹` чередуются.
 fn article_title(article: &Article) -> String {
-    let title = format!("Статья {}. {}", article.number, article.title);
+    let title = match article.title.as_str() {
+        "" => format!("Статья {}", article.number),
+        title => format!("Статья {}. {title}", article.number),
+    };
     markdown::escape(title.trim_end())
 }

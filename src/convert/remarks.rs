@@ -95,7 +95,7 @@ pub fn is_notice(text: &str) -> bool {
 pub fn is_bare_notice(text: &str) -> bool {
     static NOTICE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)^(изменения, внесенные закон.* вступают в силу|утратил силу|утрачивает силу)",
+            r"(?i)^(изменения, внесенные закон.* вступают в силу|утратила? силу|утрачивает силу)",
         )
         .unwrap()
     });
