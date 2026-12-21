@@ -29,7 +29,8 @@ use in_force::{InForce, Pending, code_in_force, in_force, released_on};
 use kind::ActKind;
 use laws::{add_missing_editions, drop_status_edition, edition_laws, law_title, repealed_by};
 use message::{
-    law_message, merge_message, release_message, repealed_reason, replaced_reason, tag_message,
+    law_message, merge_message, release_message, removal_message, repealed_reason, replaced_reason,
+    tag_message,
 };
 use names::{act_dir, adopting_body, amending_bodies, president, robot, short_title, version_tag};
 
@@ -457,10 +458,11 @@ impl<'a> Writer<'a> {
             .filter(|step| step.is_base())
             .filter_map(|step| self.predecessor(step.act))
             .collect();
-        if branch.is_none() {
-            for (old, successor) in &replaced {
+        for (old, successor) in &replaced {
+            if branch.is_none() {
                 self.retire(*old, law.date, &replaced_reason(&acts[successor.act], None));
             }
+            self.remove(branch, *old, successor, law.date);
         }
         let repealed: Vec<EditionRef> = editions
             .iter()
@@ -523,6 +525,26 @@ impl<'a> Writer<'a> {
         self.push(None, commit);
     }
 
+    /// Удаляет прежний кодекс перед новым, в `main` или в ветке нового.
+    fn remove(
+        &mut self,
+        branch: Option<usize>,
+        old: usize,
+        successor: &Successor,
+        date: NaiveDate,
+    ) {
+        let acts = &self.plan.acts;
+        let commit = Commit {
+            when: date.and_time(NaiveTime::MIN),
+            author: robot(),
+            committer: robot(),
+            message: removal_message(&acts[old], &acts[successor.act], branch.is_some()),
+            parents: Vec::new(),
+            dirs: BTreeMap::from([(act_dir(&acts[old]), BTreeMap::new())]),
+        };
+        self.push(branch, commit);
+    }
+
     fn merge(&mut self, act: usize, date: NaiveDate) {
         let (Some((old, successor)), Some(step), Some(tip)) = (
             self.predecessor(act),
@@ -533,6 +555,7 @@ impl<'a> Writer<'a> {
         };
         let reason = replaced_reason(&self.plan.acts[act], Some(date));
         self.retire(old, date, &reason);
+        self.remove(None, old, successor, date);
         let commit = Commit {
             when: date.and_time(NaiveTime::MIN),
             author: robot(),
@@ -828,7 +851,7 @@ mod tests {
         ];
         let history = build(&acts, &BTreeMap::new(), day("2025-07-01")).unwrap();
         assert!(history.warnings.is_empty());
-        assert_eq!(history.commits.len(), 3);
+        assert_eq!(history.commits.len(), 4);
         assert_eq!(
             history.tags.keys().collect::<Vec<_>>(),
             ["trudovoy-kodeks-2004"]
@@ -836,7 +859,15 @@ mod tests {
         let tag = &history.tags["trudovoy-kodeks-2004"];
         assert_eq!(tag.commit, 1);
         insta::assert_snapshot!(tag.message);
-        let last = &history.commits[2];
+        let dir = "kg/kodeksy/trudovoy-kodeks";
+        let removal = &history.commits[2];
+        assert!(removal.dirs[dir].is_empty());
+        assert!(
+            removal
+                .message
+                .starts_with("Удалён прежний кодекс от 4 августа 2004 года № 106")
+        );
+        let last = &history.commits[3];
         let files: Vec<&String> = last.dirs["kg/kodeksy/trudovoy-kodeks"].keys().collect();
         assert_eq!(files, ["README.md", "statya-001.md"]);
         assert!(last.message.contains(
@@ -871,23 +902,25 @@ mod tests {
         let history = build(&acts, &BTreeMap::new(), day("2025-07-01")).unwrap();
         assert!(history.warnings.is_empty(), "{:?}", history.warnings);
         let parents: Vec<&[usize]> = history.commits.iter().map(|c| &c.parents[..]).collect();
-        // Старый кодекс, новый в ветке, правка старого, слияние.
-        let expected: [&[usize]; 4] = [&[], &[0], &[0], &[2, 1]];
+        // Старый кодекс; в ветке удаление старого и новый; правка старого; удаление старого
+        // в `main`; слияние.
+        let expected: [&[usize]; 6] = [&[], &[0], &[1], &[0], &[3], &[4, 2]];
         assert_eq!(parents, expected);
-        assert_eq!(history.main, 3);
+        assert_eq!(history.main, 5);
         assert!(history.branches.is_empty());
-        assert_eq!(history.tags["ugolovnyy-kodeks-1997"].commit, 2);
+        assert_eq!(history.tags["ugolovnyy-kodeks-1997"].commit, 3);
         let dir = "kg/kodeksy/ugolovnyy-kodeks";
-        assert_eq!(history.commits[3].dirs[dir], history.commits[1].dirs[dir]);
+        assert!(history.commits[1].dirs[dir].is_empty() && history.commits[4].dirs[dir].is_empty());
+        assert_eq!(history.commits[5].dirs[dir], history.commits[2].dirs[dir]);
         insta::assert_snapshot!(
-            [1, 3]
+            [1, 2, 4, 5]
                 .map(|i| history.commits[i].message.as_str())
                 .join("-----\n")
         );
 
         let history = build(&acts, &BTreeMap::new(), day("2018-12-31")).unwrap();
-        assert_eq!(history.main, 2);
-        assert_eq!(history.branches["ugolovnyy-kodeks-2017"], 1);
+        assert_eq!(history.main, 3);
+        assert_eq!(history.branches["ugolovnyy-kodeks-2017"], 2);
         assert!(history.tags.is_empty());
     }
 
@@ -936,10 +969,11 @@ mod tests {
             ),
         ];
         let history = build(&acts, &BTreeMap::new(), day("2025-07-01")).unwrap();
-        let [.., branch, merge, release] = &history.commits[..] else {
+        let [.., merge, release] = &history.commits[..] else {
             panic!("мало коммитов");
         };
         assert_eq!(merge.parents.len(), 2);
+        let branch = &history.commits[merge.parents[1]];
         assert_eq!(merge.dirs, branch.dirs);
         let file =
             |commit: &Commit| commit.dirs["kg/kodeksy/ugolovnyy-kodeks"]["statya-001.md"].clone();

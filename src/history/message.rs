@@ -188,6 +188,31 @@ pub fn repealed_reason(act: &ActHistory, law: Law) -> String {
     format!("Отменён, {}: {}.", act.kind.no_successor, law.title())
 }
 
+/// Прежний кодекс удаляется отдельным коммитом перед новым: иначе git считает новый текст
+/// правкой старого, и `git blame` приписывает совпадающие строки, даже пустые, прежнему кодексу.
+pub fn removal_message(old: &ActHistory, new: &ActHistory, in_branch: bool) -> String {
+    let place = if in_branch {
+        format!(
+            "Из ветки {} удалён {} {}: ",
+            version_tag(new),
+            old.kind.previous,
+            base_law(old)
+        )
+    } else {
+        format!("Удалён {} {}: ", old.kind.previous, base_law(old))
+    };
+    format!(
+        "{place}{}\n\n\
+         Его заменяет {} ({}), следующим коммитом. Удаление вынесено в отдельный коммит, \
+         чтобы `git blame` нового кодекса не приписывал прежнему совпадающие строки.\n\
+         Последняя версия прежнего кодекса — тег {}.\n",
+        short_title(old),
+        code_title(new),
+        short_title(new),
+        version_tag(old)
+    )
+}
+
 /// Новый кодекс вступил в силу: его ветка вливается в `main`.
 pub fn merge_message(acts: &[ActHistory], old: usize, successor: &Successor) -> String {
     let new = &acts[successor.act];
