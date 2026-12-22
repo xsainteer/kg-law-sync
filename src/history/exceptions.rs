@@ -46,6 +46,46 @@ const REFERENDUMS: [(Ymd, u32, Ymd); 7] = [
     ((2021, 5, 5), 0, (2021, 4, 11)),
 ];
 
+/// Решение суда, которое вернуло прежнюю редакцию. Своей редакции на сайте у него нет.
+pub struct Restoration {
+    pub code: &'static str,
+    pub decided: Ymd,
+    /// Дата редакции, текст которой снова действует.
+    pub restored: Ymd,
+    pub explanation: &'static str,
+    pub source: &'static str,
+}
+
+const RESTORATIONS: [Restoration; 1] = [Restoration {
+    code: "1-1",
+    decided: (2007, 9, 14),
+    restored: (2003, 2, 18),
+    explanation: "Отменено действие законов «О новой редакции Конституции Кыргызской Республики» \
+        от 9 ноября 2006 года № 180 и от 15 января 2007 года № 2 (принят Жогорку Кенешем \
+        30 декабря 2006 года): Жогорку Кенеш принял их без заключения Конституционного суда, \
+        а Конституцию, принятую референдумом, можно менять только референдумом. \
+        Снова действует редакция от 18 февраля 2003 года.\n\
+        Отдельной редакции на сайте Минюста нет, текст взят из редакции 2003 года.",
+    source: "https://constsot.kg/wp-content/uploads/2026/03/ot-14-sentyabrya-2007-goda.pdf",
+}];
+
+pub fn restorations(code: &str) -> impl Iterator<Item = (NaiveDate, NaiveDate)> + '_ {
+    let ymd = |(y, m, d): Ymd| NaiveDate::from_ymd_opt(y, m, d);
+    RESTORATIONS
+        .iter()
+        .filter(move |r| r.code == code)
+        .filter_map(move |r| Some((ymd(r.decided)?, ymd(r.restored)?)))
+}
+
+/// Решение суда о возврате прежней редакции, если `law` — оно.
+pub fn restoration(law: Law) -> Option<&'static Restoration> {
+    let ymd = |(y, m, d): Ymd| NaiveDate::from_ymd_opt(y, m, d);
+    let court = law.kind == crate::law::Kind::Court;
+    RESTORATIONS
+        .iter()
+        .find(|r| court && ymd(r.decided) == Some(law.date))
+}
+
 pub fn adopted_by(code: &str) -> Option<&'static str> {
     let found = ADOPTED_BY.iter().find(|(act, _)| *act == code);
     found.map(|(_, body)| *body)

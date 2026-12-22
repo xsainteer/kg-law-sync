@@ -187,6 +187,25 @@ pub fn add_missing_editions(act: &mut ActHistory, laws: &mut Vec<Law>, warnings:
     }
 }
 
+/// Решение суда вернуло прежнюю редакцию: у него своей редакции на сайте нет, поэтому она
+/// собирается из прежней. Ставится после чистки, иначе чистка сочла бы откат правок опечаткой.
+pub fn add_restored_editions(act: &mut ActHistory, laws: &mut Vec<Law>) {
+    let restorations: Vec<_> = super::exceptions::restorations(&act.code).collect();
+    for (decided, restored) in restorations {
+        let Some(source) = act.editions.iter().find(|e| e.date == restored) else {
+            continue;
+        };
+        let mut edition = source.clone();
+        edition.date = decided;
+        // Баннер «УТРАТИЛА СИЛУ» прежней редакции к возвращённому тексту не относится.
+        edition.text.notices.clear();
+        let law = Law::court(decided);
+        let at = laws.partition_point(|other| *other < law);
+        laws.insert(at, law);
+        act.editions.insert(at, edition);
+    }
+}
+
 /// Единственный закон с датой редакции в шапке её текста.
 fn in_header(edition: &EditionData, date: chrono::NaiveDate) -> Option<Law> {
     let header = edition.text.files.get(README)?;

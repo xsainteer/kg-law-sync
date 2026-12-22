@@ -52,7 +52,7 @@ impl Law {
         Self { date, kind, number }
     }
 
-    fn court(date: NaiveDate) -> Self {
+    pub fn court(date: NaiveDate) -> Self {
         Self {
             date,
             kind: Kind::Court,

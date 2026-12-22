@@ -74,6 +74,10 @@ pub fn law_message(
             russian_date(act.text_as_of.unwrap_or(law.date))
         ));
     }
+    let restoration = exceptions::restoration(law);
+    if let Some(restoration) = restoration {
+        paragraphs.push(restoration.explanation.to_string());
+    }
     let related = editions
         .iter()
         .find_map(|step| related(&acts[step.act], law));
@@ -138,6 +142,9 @@ pub fn law_message(
             trailers.push(format!("Readings: {}", dates.join(", ")));
         }
         trailers.push(format!("Initiator-Source: {}", initiative.source));
+    }
+    if let Some(restoration) = restoration {
+        trailers.push(format!("Amending-Act: {}", restoration.source));
     }
     if let (true, Some(related)) = (base.is_empty(), related) {
         trailers.push(format!(

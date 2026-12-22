@@ -27,7 +27,10 @@ use crate::law::Law;
 use crate::parallel;
 use in_force::{InForce, Pending, code_in_force, in_force, released_on};
 use kind::ActKind;
-use laws::{add_missing_editions, drop_status_edition, edition_laws, law_title, repealed_by};
+use laws::{
+    add_missing_editions, add_restored_editions, drop_status_edition, edition_laws, law_title,
+    repealed_by,
+};
 use message::{
     law_message, merge_message, release_message, removal_message, repealed_reason, replaced_reason,
     tag_message,
@@ -326,6 +329,7 @@ fn clean_act(act: &mut ActHistory, warnings: &mut Vec<String>) -> Result<Vec<Law
     add_missing_editions(act, &mut laws, warnings);
     let mut texts: Vec<&mut Converted> = act.editions.iter_mut().map(|e| &mut e.text).collect();
     clean(&mut texts, &laws);
+    add_restored_editions(act, &mut laws);
     Ok(laws)
 }
 
