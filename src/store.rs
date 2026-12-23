@@ -376,7 +376,16 @@ fn edition_date(e: &Edition) -> Result<NaiveDate> {
         .filter(|n| !n.is_empty())
         .take(3)
         .collect();
-    NaiveDate::parse_from_str(&numbers.join("."), "%d.%m.%Y")
+    let date = NaiveDate::parse_from_str(&numbers.join("."), "%d.%m.%Y");
+    // Без точки: "04.081998" у закона 4-4976.
+    let glued = || match numbers[..] {
+        [day, month_year] if day.len() == 2 && month_year.len() == 6 => {
+            NaiveDate::parse_from_str(&format!("{day}{month_year}"), "%d%m%Y").ok()
+        }
+        _ => None,
+    };
+    date.ok()
+        .or_else(glued)
         .with_context(|| format!("редакция {}: нет даты в названии {:?}", e.id, e.name_rus))
 }
 
@@ -473,6 +482,7 @@ mod tests {
         for (name, want) in [
             ("06.11.2026", "2026-11-06"),
             ("14.11.2025 № 257", "2025-11-14"),
+            ("04.081998", "1998-08-04"),
         ] {
             assert_eq!(edition_date(&edition(name)).unwrap().to_string(), want);
         }
