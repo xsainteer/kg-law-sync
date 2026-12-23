@@ -52,12 +52,16 @@ struct Adaptive {
     floor: Duration,
     /// Запросов подряд без ошибок на текущей паузе.
     calm: u32,
+    /// Пауза, на которой началась текущая серия ошибок. Повторы ждут всё дольше, но причина —
+    /// эта пауза: от неё и считаются граница и запись о запрете.
+    trouble_from: Option<Duration>,
     log: PathBuf,
 }
 
 impl Pace {
     fn succeeded(&mut self) {
         let Some(a) = &mut self.adaptive else { return };
+        a.trouble_from = None;
         a.calm += 1;
         if a.calm < CALM_REQUESTS || self.pause <= a.floor {
             return;
@@ -77,7 +81,8 @@ impl Pace {
     /// Сайт начал сбоить: возможно, мы слишком часто спрашиваем.
     fn troubled(&mut self, what: &str) {
         let Some(a) = &mut self.adaptive else { return };
-        a.floor = a.floor.max(round(self.pause.mul_f64(1.25)));
+        let from = *a.trouble_from.get_or_insert(self.pause);
+        a.floor = a.floor.max(round(from.mul_f64(1.25)));
         let longer = (self.pause * 2).max(a.floor);
         let line = format!(
             "пауза {} -> {} с: {what} после {} запросов без ошибок; ниже {} с больше не опускаюсь",
@@ -93,11 +98,8 @@ impl Pace {
 
     fn blocked(&mut self, status: u16) {
         let Some(a) = &mut self.adaptive else { return };
-        let line = format!(
-            "{BANNED} {} с: HTTP {status} после {} запросов на этой паузе",
-            secs(self.pause),
-            a.calm
-        );
+        let from = a.trouble_from.unwrap_or(self.pause);
+        let line = format!("{BANNED} {} с: HTTP {status}", secs(from));
         a.write(&line);
     }
 }
@@ -176,6 +178,7 @@ impl SlowClient {
             adaptive: Some(Adaptive {
                 floor,
                 calm: 0,
+                trouble_from: None,
                 log,
             }),
         };
@@ -257,6 +260,7 @@ mod tests {
             adaptive: Some(Adaptive {
                 floor: Duration::from_secs_f64(floor),
                 calm: 0,
+                trouble_from: None,
                 log: std::env::temp_dir().join("kg-law-sync-pace-test.log"),
             }),
         }
@@ -281,6 +285,18 @@ mod tests {
         p.troubled("HTTP 503");
         assert_eq!(p.pause, Duration::from_secs(8));
         assert_eq!(p.adaptive.as_ref().unwrap().floor, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn repeated_trouble_keeps_floor_from_first_pause() {
+        let mut p = pace(2.5, 1.0);
+        for _ in 0..4 {
+            p.troubled("HTTP 429");
+        }
+        assert_eq!(p.pause, Duration::from_secs(40));
+        let a = p.adaptive.as_ref().unwrap();
+        assert_eq!(a.floor, Duration::from_secs_f64(3.2));
+        assert_eq!(a.trouble_from, Some(Duration::from_secs_f64(2.5)));
     }
 
     #[test]
