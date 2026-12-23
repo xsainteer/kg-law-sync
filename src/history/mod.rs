@@ -213,6 +213,12 @@ struct Schedule {
     pending: BTreeMap<Law, Vec<Pending>>,
 }
 
+/// Изменяющий закон уже есть в истории коммитом, своей папки у него нет, даже если сайт
+/// показывает у него несколько редакций.
+pub fn has_own_history(code: &str, name: &str) -> bool {
+    !(kind::of(code).is_law() && crate::law::is_amending(&names::quoted_title(name)))
+}
+
 /// Законы истории с названиями: по ним ищутся инициаторы.
 pub fn law_titles(plan: &Plan) -> Vec<LawTitle> {
     let titles = plan.steps.iter().map(|(law, editions)| LawTitle {
@@ -263,8 +269,10 @@ pub fn plan(mut acts: Vec<ActHistory>) -> Result<Plan> {
     let cleaned = clean_acts(&mut acts, &mut warnings)?;
     let mut steps: BTreeMap<Law, Vec<EditionRef>> = BTreeMap::new();
     let mut successors = Vec::with_capacity(acts.len());
+    // Законов тысячи: имя папки считается один раз, а не для каждой пары актов.
+    let dirs: Vec<String> = acts.iter().map(act_dir).collect();
     for (a, mut laws) in cleaned.into_iter().enumerate() {
-        let mut successor = find_successor(&acts, a);
+        let mut successor = find_successor(&acts, &dirs, a);
         if let Some(successor) = &mut successor {
             let mut end = laws.partition_point(|law| law.date < successor.date);
             successor.repealed_by = laws.get(end).copied();
@@ -305,16 +313,28 @@ pub fn plan(mut acts: Vec<ActHistory>) -> Result<Plan> {
     })
 }
 
-/// Законы редакций каждого акта.
-fn clean_acts(acts: &mut [ActHistory], warnings: &mut Vec<String>) -> Result<Vec<Vec<Law>>> {
+/// Законы редакций каждого акта. Закон, который не разобрался, выбрасывается: их тысячи,
+/// а кодекс или Конституция без истории — ошибка.
+fn clean_acts(acts: &mut Vec<ActHistory>, warnings: &mut Vec<String>) -> Result<Vec<Vec<Law>>> {
     let cleaned = parallel::map(acts.iter_mut(), |act| {
         let mut warnings = Vec::new();
         (clean_act(act, &mut warnings), warnings)
     });
     let mut all = Vec::with_capacity(cleaned.len());
-    for (laws, act_warnings) in cleaned {
+    let mut dropped = Vec::new();
+    for (a, (laws, act_warnings)) in cleaned.into_iter().enumerate() {
         warnings.extend(act_warnings);
-        all.push(laws?);
+        match laws {
+            Ok(laws) => all.push(laws),
+            Err(err) if acts[a].kind.is_law() => {
+                warnings.push(format!("{} пропущен: {err:#}", acts[a].code));
+                dropped.push(a);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    for a in dropped.into_iter().rev() {
+        acts.remove(a);
     }
     Ok(all)
 }
@@ -511,7 +531,9 @@ impl<'a> Writer<'a> {
     fn retire(&mut self, old: usize, date: NaiveDate, reason: &str) {
         self.active.retain(|p| p.act != old);
         let act = &self.plan.acts[old];
-        let Some(commit) = self.main else { return };
+        let Some(commit) = self.main.filter(|_| act.kind.tagged) else {
+            return;
+        };
         let tag = Tag {
             commit,
             when: date.and_time(NaiveTime::MIN),
@@ -637,11 +659,10 @@ impl<'a> Writer<'a> {
 }
 
 /// Следующий по дате акт с той же папкой.
-fn find_successor(acts: &[ActHistory], act: usize) -> Option<Successor> {
+fn find_successor(acts: &[ActHistory], dirs: &[String], act: usize) -> Option<Successor> {
     let adopted = |a: usize| acts[a].editions[0].date;
-    let dir = act_dir(&acts[act]);
     (0..acts.len())
-        .filter(|&a| adopted(a) > adopted(act) && act_dir(&acts[a]) == dir)
+        .filter(|&a| adopted(a) > adopted(act) && dirs[a] == dirs[act])
         .min_by_key(|&a| adopted(a))
         .map(|a| Successor {
             act: a,

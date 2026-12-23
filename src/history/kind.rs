@@ -1,5 +1,5 @@
-//! Вид акта: папка и слова для сообщений. Чтобы собирать историю законов или указов, нужно
-//! описать здесь их вид и выбрать его в `commands/load.rs`.
+//! Вид акта: папка и слова для сообщений. Чтобы собирать историю указов, нужно описать здесь
+//! их вид и выбрать его в `of`.
 
 #[derive(Debug)]
 pub struct ActKind {
@@ -9,6 +9,9 @@ pub struct ActKind {
     pub folder: &'static str,
     /// Конституция одна, поэтому лежит прямо в своей папке, без подпапки по названию.
     pub single: bool,
+    /// Тег на последнюю версию прежнего акта. У законов их были бы сотни, поэтому только у
+    /// кодексов и Конституций.
+    pub tagged: bool,
     /// Кто принимает такие акты.
     pub adopted_by: &'static str,
     /// «Отменён, нового кодекса вместо него нет».
@@ -45,6 +48,7 @@ pub static CODE: ActKind = ActKind {
     title: "Кодекс",
     folder: "kodeksy",
     single: false,
+    tagged: true,
     adopted_by: super::names::PARLIAMENT,
     no_successor: "нового кодекса вместо него нет",
     about_another: "о другом кодексе",
@@ -69,6 +73,7 @@ pub static CONSTITUTION: ActKind = ActKind {
     title: "Конституция",
     folder: "konstitutsiya",
     single: true,
+    tagged: true,
     adopted_by: super::names::REFERENDUM,
     no_successor: "новой Конституции вместо неё нет",
     about_another: "о другом акте",
@@ -87,12 +92,44 @@ pub static CONSTITUTION: ActKind = ActKind {
     },
 };
 
-/// Вид акта по коду на сайте: `1-` — Конституции, `3-` и старые числовые — кодексы.
+pub static LAW: ActKind = ActKind {
+    title: "Закон",
+    folder: "zakony",
+    single: false,
+    tagged: false,
+    adopted_by: super::names::PARLIAMENT,
+    no_successor: "нового закона вместо него нет",
+    about_another: "о другом законе",
+    words: Words {
+        title_acc: None,
+        previous: "прежний закон",
+        previous_acc: "прежний закон",
+        previous_gen: "прежнего закона",
+        previous_dat: "прежнему",
+        new_gen: "нового закона",
+        removed: "удалён",
+        replaced: "заменён",
+        repealed: "отменён",
+        repealed_participle: "утративший",
+        it: "его",
+    },
+};
+
+/// Вид акта по коду на сайте: `1-` — Конституции, `4-` — законы, `3-` и старые числовые —
+/// кодексы.
 pub fn of(code: &str) -> &'static ActKind {
     if code.starts_with("1-") {
         &CONSTITUTION
+    } else if code.starts_with("4-") {
+        &LAW
     } else {
         &CODE
+    }
+}
+
+impl ActKind {
+    pub fn is_law(&self) -> bool {
+        std::ptr::eq(self, &LAW)
     }
 }
 

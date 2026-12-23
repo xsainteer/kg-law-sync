@@ -84,6 +84,13 @@ impl fmt::Display for Law {
 }
 
 /// «11 июня 2026 года»
+/// «О внесении изменений в ...», «О признании утратившими силу ...»: такой закон меняет
+/// другие акты и уже есть в истории коммитом, своя папка ему не нужна.
+pub fn is_amending(title: &str) -> bool {
+    let title = title.to_lowercase();
+    title.starts_with("о внесении") || title.starts_with("о признании утратив")
+}
+
 pub fn russian_date(date: NaiveDate) -> String {
     let month = MONTHS[date.month0() as usize];
     format!("{} {month} {} года", date.day(), date.year())

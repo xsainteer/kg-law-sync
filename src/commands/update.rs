@@ -33,12 +33,12 @@ pub async fn update(
         bail!("в базе нет ни одного акта, сначала: kg-law-sync fetch <код>");
     }
     for code in &codes {
-        fetch(store, cbd, code, LANG, false).await?;
+        fetch(store, cbd, code, LANG, false, false).await?;
     }
     for code in CONSTITUTIONS {
         if !store.has_act(code).await? {
             println!("Нет в базе: {code}");
-            fetch(store, cbd, code, LANG, false).await?;
+            fetch(store, cbd, code, LANG, false, false).await?;
         }
     }
     fetch_new_codes(store, cbd).await?;
@@ -84,7 +84,7 @@ async fn fetch_new_codes(store: &Store, cbd: &CbdClient) -> Result<()> {
         let authority = document.authority.and_then(|a| a.name_rus);
         if authority.is_some_and(|name| name.contains("Жогорку Кенеш")) {
             println!("Новый кодекс: {code}");
-            fetch(store, cbd, &code, LANG, false).await?;
+            fetch(store, cbd, &code, LANG, false, false).await?;
         } else {
             println!("! {code} принял не парламент, пропущен");
         }

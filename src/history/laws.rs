@@ -20,9 +20,11 @@ pub fn drop_status_edition(act: &mut ActHistory) {
             files
         };
         let notices = last.text.notices.values().flatten();
-        let repealed = notices
-            .map(|n| n.to_lowercase())
-            .any(|n| n.starts_with("утратил силу") || n.starts_with("утратила силу"));
+        let repealed = notices.map(|n| n.to_lowercase()).any(|n| {
+            ["утратил силу", "утратила силу", "утратило силу"]
+                .iter()
+                .any(|s| n.starts_with(s))
+        });
         let same = articles(prev) == articles(last);
         let out_of_order = last.date < prev.date && (repealed || same);
         if out_of_order || (act.kind.single && repealed && same) {

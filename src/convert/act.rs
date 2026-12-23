@@ -1,6 +1,6 @@
 //! Акт, разобранный на статьи, и сам разбор: куда отнести каждый абзац.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 use super::headings::{
     ArticleNumber, Level, article_heading, heading_level, is_appendix_title, is_bare_chapter,
@@ -11,7 +11,7 @@ use super::remarks::{
     Remark, cut_trailing_note, is_bare_notice, is_court_practice, is_kyrgyz_only_change,
     is_law_list, is_notice, is_reference, is_repealed_title, remark_kind,
 };
-use super::{NoArticles, README, Remarks};
+use super::{README, Remarks};
 
 pub enum TocItem {
     Heading(Level, String),
@@ -58,14 +58,11 @@ enum Place {
     Appendix,
 }
 
-/// Раскладывает абзацы по статьям и приложениям.
+/// Раскладывает абзацы по статьям и приложениям. Без статей весь текст остаётся в преамбуле.
 pub fn split(blocks: Vec<Block>) -> Result<Act> {
     let mut splitter = Splitter::new(&blocks);
     for (index, block) in blocks.into_iter().enumerate() {
         splitter.add(index, block);
-    }
-    if splitter.act.articles.is_empty() {
-        bail!(NoArticles);
     }
     Ok(splitter.act)
 }

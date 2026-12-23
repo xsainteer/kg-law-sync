@@ -32,6 +32,14 @@ pub fn law_message(
     let base_act = editions.iter().find(|s| s.is_base()).map(|s| &acts[s.act]);
     let subject = match base_act {
         Some(act) if act.kind.single => code_title(act),
+        // Закон КР от 30 июля 2002 года № 133 "О внутренней миграции" — как на сайте.
+        Some(act) if act.kind.is_law() => {
+            format!(
+                "{} \"{}\"",
+                code_title(act),
+                super::names::quoted_title(&act.name)
+            )
+        }
         Some(act) => format!("{}: {base}", code_title(act)),
         None => {
             let names = |gone: bool| -> String {
@@ -102,14 +110,17 @@ pub fn law_message(
     }
     for step in repealed {
         let act = &acts[step.act];
-        paragraphs.push(format!(
-            "{} {} {}, {} последняя версия — тег {}.",
-            short_title(act),
-            base_law(act),
-            act.kind.words.removed,
-            act.kind.words.it,
-            version_tag(act)
-        ));
+        let words = &act.kind.words;
+        let what = format!("{} {} {}", short_title(act), base_law(act), words.removed);
+        paragraphs.push(if act.kind.tagged {
+            format!(
+                "{what}, {} последняя версия — тег {}.",
+                words.it,
+                version_tag(act)
+            )
+        } else {
+            format!("{what}.")
+        });
     }
     for step in editions.iter().filter(|step| !repealed.contains(step)) {
         let act = &acts[step.act];
@@ -200,6 +211,9 @@ fn replacement(old: &ActHistory, new: &ActHistory, successor: &Successor) -> Str
         let participle = words.repealed_participle;
         text.push_str(&format!(", {participle} силу по Закону КР {repeal}"));
     }
+    if !old.kind.tagged {
+        return format!("{text}.");
+    }
     let tag = version_tag(old);
     format!(
         "{text}.\n{} последняя версия — тег {tag}.",
@@ -265,11 +279,19 @@ pub fn removal_message(old: &ActHistory, new: &ActHistory, in_branch: bool) -> S
     } else {
         place
     };
+    let tag = if old.kind.tagged {
+        format!(
+            "Последняя версия {} — тег {}.\n",
+            words.previous_gen,
+            version_tag(old)
+        )
+    } else {
+        String::new()
+    };
     format!(
         "{place}{}\n\n\
          {} заменяет {}, следующим коммитом. Удаление вынесено в отдельный коммит, \
-         чтобы `git blame` {} не приписывал {} совпадающие строки.\n\
-         Последняя версия {} — тег {}.\n",
+         чтобы `git blame` {} не приписывал {} совпадающие строки.\n{tag}",
         if old.kind.single {
             String::new()
         } else {
@@ -279,8 +301,6 @@ pub fn removal_message(old: &ActHistory, new: &ActHistory, in_branch: bool) -> S
         full_title(new),
         new.kind.words.new_gen,
         words.previous_dat,
-        words.previous_gen,
-        version_tag(old)
     )
 }
 

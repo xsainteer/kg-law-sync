@@ -4,10 +4,13 @@ use std::collections::BTreeMap;
 
 use super::act::{Act, Article, TocItem, appendix_file};
 use super::html::Block;
-use super::{Converted, README, markdown};
+use super::{Converted, README, Remarks, TEXT, markdown};
 use crate::law::find_date;
 
 pub fn render(act: Act) -> Converted {
+    if act.articles.is_empty() {
+        return render_whole(act);
+    }
     let mut warnings = act.warnings;
     let mut files = BTreeMap::new();
 
@@ -82,6 +85,41 @@ pub fn render(act: Act) -> Converted {
         notices: act.notices,
         references: act.references,
         warnings,
+    }
+}
+
+/// Акт без статей: заголовок в README, остальное в `tekst.md`. Пометки об изменениях
+/// относятся к тексту, иначе чистка не узнала бы, какой закон его менял.
+fn render_whole(mut act: Act) -> Converted {
+    let mut blocks = std::mem::take(&mut act.preamble);
+    blocks.append(&mut act.signature);
+    let mut files = BTreeMap::new();
+    let (title, text) = match blocks.split_first() {
+        Some((title, text)) => (markdown::escape(title.text()), markdown::blocks(text)),
+        None => (String::new(), String::new()),
+    };
+    files.insert(
+        README.to_string(),
+        format!("# {title}\n\n[Текст]({TEXT})\n"),
+    );
+    files.insert(TEXT.to_string(), text + "\n");
+    let to_text = |mut remarks: Remarks| {
+        if let Some(readme) = remarks.remove(README) {
+            remarks.entry(TEXT.to_string()).or_default().extend(readme);
+        }
+        remarks
+    };
+    let adopted = blocks
+        .iter()
+        .skip_while(|b| !b.text().starts_with("Принят"))
+        .find_map(|b| find_date(b.text()));
+    Converted {
+        files,
+        adopted,
+        notes: to_text(act.notes),
+        notices: to_text(act.notices),
+        references: to_text(act.references),
+        warnings: act.warnings,
     }
 }
 

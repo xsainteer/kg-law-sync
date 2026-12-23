@@ -22,6 +22,8 @@ use remarks::{merge_broken_remarks, split_note_and_comment};
 use render::render;
 
 pub const README: &str = "README.md";
+/// Весь текст акта без статей: ратификации, законы из одних пунктов.
+pub const TEXT: &str = "tekst.md";
 
 /// Акт не разделён на статьи: ратификация, указ, кодекс этики.
 #[derive(Debug)]
@@ -56,6 +58,10 @@ pub struct Converted {
 }
 
 impl Converted {
+    pub fn has_articles(&self) -> bool {
+        !self.files.contains_key(TEXT)
+    }
+
     /// «(По состоянию на 1 июля 1996 года)» в шапке кодексов Киргизской ССР.
     pub fn as_of(&self) -> Option<NaiveDate> {
         static AS_OF: LazyLock<Regex> =
@@ -179,6 +185,23 @@ mod tests {
             ["Внимание! Изменения вступают в силу с 2026 года; изменения Закона N 253 – позже"]
         );
         assert!(converted.files[README].starts_with("# КОДЕКС\n"));
+    }
+
+    #[test]
+    fn puts_act_without_articles_into_text_file() {
+        let source = "<p><b>О ратификации Соглашения</b>\
+                      <p>1. Ратифицировать Соглашение.\
+                      <p>(В редакции Закона КР от 6 мая 2016 года № 54)\
+                      <p>2. Настоящий Закон вступает в силу со дня опубликования.";
+        let converted = convert(source).unwrap();
+        assert!(!converted.has_articles());
+        assert_eq!(
+            converted.files[README],
+            "# О ратификации Соглашения\n\n[Текст](tekst.md)\n"
+        );
+        assert!(converted.files[TEXT].contains("Ратифицировать"));
+        assert!(!converted.files[TEXT].contains("В редакции"));
+        assert_eq!(converted.notes.keys().collect::<Vec<_>>(), [TEXT]);
     }
 
     #[test]

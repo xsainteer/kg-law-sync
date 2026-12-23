@@ -16,19 +16,22 @@ pub fn short_title(act: &ActHistory) -> String {
     if act.kind.single {
         return act.kind.title.to_string();
     }
-    let name = act.name.split_whitespace().collect::<Vec<_>>().join(" ");
-    let title = match name.split_once(['"', '«']) {
-        Some((_, rest)) => rest
-            .rsplit_once(['"', '»'])
-            .map_or(rest, |(title, _)| title),
-        None => &name,
-    };
+    let title = quoted_title(&act.name);
+    let title = title.as_str();
     // «Уголовный кодекс Кыргызской Республики от 1 октября 1997 года № 68»
     let title = match title.rsplit_once(" от ") {
         Some((title, date)) if date.trim_start().starts_with(|c: char| c.is_ascii_digit()) => title,
         _ => title,
     };
     let mut title = title.to_string();
+    // «О внутренней миграции в Кыргызской Республике». У кодексов не убирается: папка
+    // kodeks-o-vyborakh-v-kyrgyzskoy-respublike уже опубликована.
+    if act.kind.is_law() {
+        for suffix in [" в Кыргызской Республике", " в Республике Кыргызстан"]
+        {
+            title = title.trim_end_matches(suffix).to_string();
+        }
+    }
     for country in [
         "Кыргызской Республики",
         "Киргизской ССР",
@@ -47,13 +50,44 @@ pub fn short_title(act: &ActHistory) -> String {
     }
 }
 
-/// Одна папка — один кодекс, даже если новый назвали иначе.
+/// Название в кавычках из полного: `Закон КР от ... "О внутренней миграции"`. Пробелы
+/// на сайте бывают двойными и стоят внутри кавычек.
+pub fn quoted_title(name: &str) -> String {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = match name.split_once(['"', '«']) {
+        Some((_, rest)) => rest
+            .rsplit_once(['"', '»'])
+            .map_or(rest, |(title, _)| title),
+        None => &name,
+    };
+    title.trim().to_string()
+}
+
+/// Одна папка — один кодекс, даже если новый назвали иначе. Закон того же названия тоже
+/// занимает папку прежнего.
 pub fn act_dir(act: &ActHistory) -> String {
     if act.kind.single {
         return format!("kg/{}", act.kind.folder);
     }
     let title = short_title(act);
-    format!("kg/{}/{}", act.kind.folder, slug(current_title(&title)))
+    let mut title = current_title(&title);
+    // «Закон о внутренней миграции» лежит в kg/zakony/o-vnutrenney-migratsii
+    if act.kind.is_law() {
+        title = title
+            .strip_prefix(act.kind.title)
+            .map_or(title, str::trim_start);
+    }
+    format!("kg/{}/{}", act.kind.folder, shortened(&slug(title)))
+}
+
+/// Длинные названия обрезаются по целым словам: Windows не открывает пути длиннее 260 знаков.
+fn shortened(slug: &str) -> String {
+    const MAX: usize = 80;
+    if slug.len() <= MAX {
+        return slug.to_string();
+    }
+    let cut = slug[..=MAX].rfind('-').unwrap_or(MAX);
+    slug[..cut].to_string()
 }
 
 fn slug(text: &str) -> String {

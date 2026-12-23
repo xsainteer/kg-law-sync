@@ -138,7 +138,7 @@ async fn main() -> Result<()> {
             if list {
                 commands::fetch::list_editions(&store, &client, &code, &lang).await
             } else {
-                commands::fetch::fetch(&store, &client, &code, &lang, refresh).await
+                commands::fetch::fetch(&store, &client, &code, &lang, refresh, false).await
             }
         }
         Command::Convert { code } => {

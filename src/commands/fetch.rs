@@ -3,6 +3,7 @@
 use anyhow::{Result, bail};
 
 use crate::api::{CbdClient, Edition};
+use crate::history::has_own_history;
 use crate::http::Blocked;
 use crate::store::{SavedText, Store};
 
@@ -36,11 +37,18 @@ pub async fn fetch_all(
     }
     let mut codes = store.acts_to_fetch(lang, min_editions).await?;
     codes.retain(|code| code.starts_with(prefix));
+    // Карточка уже показала, что это изменяющий закон: его тексты не нужны.
+    let names = store.act_names().await?;
+    codes.retain(|code| {
+        names
+            .get(code)
+            .is_none_or(|name| has_own_history(code, name))
+    });
     let mut failed: Vec<&str> = Vec::new();
     let mut in_row = 0;
     for (i, code) in codes.iter().enumerate() {
         println!("Акт {} из {}: {code}", i + 1, codes.len());
-        let Err(err) = fetch(store, client, code, lang, false).await else {
+        let Err(err) = fetch(store, client, code, lang, false, true).await else {
             in_row = 0;
             continue;
         };
@@ -63,7 +71,7 @@ pub async fn list_editions(
     code: &str,
     lang: &str,
 ) -> Result<()> {
-    let editions = fetch_card(store, client, code, lang).await?;
+    let (_, editions) = fetch_card(store, client, code, lang).await?;
     let mut saved = 0;
     for e in &editions {
         let has_text = store.has_text(e.id, lang).await?;
@@ -81,8 +89,13 @@ pub async fn fetch(
     code: &str,
     lang: &str,
     refresh: bool,
+    only_own_history: bool,
 ) -> Result<()> {
-    let editions = fetch_card(store, client, code, lang).await?;
+    let (name, editions) = fetch_card(store, client, code, lang).await?;
+    if only_own_history && !has_own_history(code, &name) {
+        println!("  изменяющий закон: уже есть в истории коммитом, тексты не нужны");
+        return Ok(());
+    }
     let (mut new, mut changed, mut skipped) = (0, 0, 0);
     for e in &editions {
         if !refresh && store.has_text(e.id, lang).await? {
@@ -118,12 +131,13 @@ async fn fetch_card(
     client: &CbdClient,
     code: &str,
     lang: &str,
-) -> Result<Vec<Edition>> {
+) -> Result<(String, Vec<Edition>)> {
     let (doc, raw) = client.get_document(code, lang).await?;
     store.save_act(code, &doc, &raw).await?;
-    println!("{}", doc.name_rus.as_deref().unwrap_or(code));
+    let name = doc.name_rus.clone().unwrap_or_default();
+    println!("{}", if name.is_empty() { code } else { &name });
 
     let mut editions = doc.editions;
     editions.sort_by_key(|e| e.edition_code);
-    Ok(editions)
+    Ok((name, editions))
 }

@@ -196,6 +196,17 @@ impl Store {
         Ok(sqlx::query_scalar(query).fetch_all(&self.pool).await?)
     }
 
+    /// Код -> полное название всех актов с карточкой.
+    pub async fn act_names(&self) -> Result<std::collections::HashMap<String, String>> {
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as("SELECT code, name_ru FROM acts")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(code, name)| (code, name.unwrap_or_default()))
+            .collect())
+    }
+
     pub async fn has_act(&self, code: &str) -> Result<bool> {
         let query = "SELECT count(*) FROM acts WHERE code = ?";
         let count: i64 = sqlx::query_scalar(query)
