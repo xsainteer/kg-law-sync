@@ -379,13 +379,15 @@ fn schedule(plan: &Plan, today: NaiveDate, warnings: &mut Vec<String>) -> Schedu
             };
             // Вступить в силу после отмены кодекса изменения уже не могут.
             let end = plan.successors[step.act].as_ref().map(|s| s.date);
-            if let Some(date) = released.filter(|date| end.is_none_or(|end| *date < end)) {
+            let released = released.filter(|date| end.is_none_or(|end| *date < end));
+            if let Some(date) = released {
                 events.insert((date, Event::Release(*law)));
             }
             pending.entry(*law).or_default().push(Pending {
                 act: step.act,
                 law: *law,
                 in_force,
+                released,
                 files: changes(act, step.edition).all(),
             });
         }
@@ -599,7 +601,10 @@ impl<'a> Writer<'a> {
     }
 
     fn release(&mut self, law: Law, date: NaiveDate) {
-        let released: Vec<Pending> = self.active.extract_if(.., |p| p.law == law).collect();
+        let released: Vec<Pending> = self
+            .active
+            .extract_if(.., |p| p.law == law && p.released == Some(date))
+            .collect();
         let mut by_branch: BTreeMap<Option<usize>, Vec<Pending>> = BTreeMap::new();
         for p in released {
             let branch = self.branch(p.act, date);
@@ -825,6 +830,52 @@ mod tests {
         assert_eq!(commits[2].committer.email, "prezident@laws.invalid");
         assert!(commits[2].message.contains("Изменено: статья 1\n"));
         assert!(commits[2].message.contains("\nIn-force: 2025-07-01\n"));
+    }
+
+    /// Закон № 7 меняет два кодекса с разными сроками: пометка снимается в каждом в свой день.
+    #[test]
+    fn releases_each_act_on_its_own_date() {
+        let edition = |date: &str| {
+            format!(
+                "<p><i>Внимание! Изменения, внесенные Законом КР от 1 марта 2025 года № 7, \
+                 вступают в силу с {date}</i><p>КОДЕКС<p><b>Статья 1. А</b><p>Новый.\
+                 <p>(В редакции Закона КР от 1 марта 2025 года № 7)"
+            )
+        };
+        let old = "<p>КОДЕКС<p><b>Статья 1. А</b><p>Старый.";
+        let (soon, later) = (edition("1 июля 2025 года"), edition("1 января 2026 года"));
+        let acts = [
+            act(
+                "3-1",
+                "Уголовный кодекс",
+                5,
+                &[("2025-01-10", old), ("2025-03-01", &soon)],
+            ),
+            act(
+                "3-2",
+                "Трудовой кодекс",
+                6,
+                &[("2025-01-10", old), ("2025-03-01", &later)],
+            ),
+        ];
+        let history = build(&acts, &BTreeMap::new(), day("2025-12-31")).unwrap();
+        let release = history.commits.last().unwrap();
+        assert!(
+            release
+                .message
+                .starts_with("Вступил в силу Закон КР от 1 марта 2025 года № 7")
+        );
+        assert_eq!(
+            release.dirs.keys().collect::<Vec<_>>(),
+            ["kg/kodeksy/ugolovnyy-kodeks"]
+        );
+        let history = build(&acts, &BTreeMap::new(), day("2026-01-01")).unwrap();
+        let release = history.commits.last().unwrap();
+        assert_eq!(
+            release.dirs.keys().collect::<Vec<_>>(),
+            ["kg/kodeksy/trudovoy-kodeks"]
+        );
+        assert!(release.message.contains("In-force: 2026-01-01"));
     }
 
     /// Баннера нет, только статус на сайте. Его смена добавляет коммит, а прежние не меняет.

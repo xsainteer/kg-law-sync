@@ -25,6 +25,10 @@ pub struct Pending {
     pub act: usize,
     pub law: Law,
     pub in_force: InForce,
+    /// День, когда пометку снять. У одного закона он бывает разным для разных кодексов:
+    /// № 257 от 14.11.2025 меняет Трудовой кодекс с 2026 года, а Гражданский процессуальный —
+    /// с 2027-го.
+    pub released: Option<NaiveDate>,
     pub files: BTreeSet<String>,
 }
 
