@@ -262,13 +262,16 @@ impl Store {
     }
 
     /// Акты каталога, у которых скачаны не все тексты.
-    pub async fn acts_to_fetch(&self, lang: &str) -> Result<Vec<String>> {
+    /// У изменяющего закона одна редакция: он уже есть в истории коммитом, своя папка ему не нужна.
+    pub async fn acts_to_fetch(&self, lang: &str, min_editions: u32) -> Result<Vec<String>> {
         Ok(sqlx::query_scalar(
             "SELECT act_code FROM catalog c
-             WHERE NOT EXISTS (
-                SELECT 1 FROM edition_texts t WHERE t.edition_id = c.edition_id AND t.lang = ?)
-             GROUP BY act_code ORDER BY min(edition_id)",
+             GROUP BY act_code
+             HAVING count(*) >= ? AND sum(NOT EXISTS (
+                SELECT 1 FROM edition_texts t WHERE t.edition_id = c.edition_id AND t.lang = ?)) > 0
+             ORDER BY min(edition_id)",
         )
+        .bind(min_editions)
         .bind(lang)
         .fetch_all(&self.pool)
         .await?)

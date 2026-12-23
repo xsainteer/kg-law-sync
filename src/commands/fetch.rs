@@ -22,13 +22,19 @@ pub async fn catalog(store: &Store, client: &CbdClient) -> Result<()> {
 }
 
 /// Сломанный акт пропускаем, но если ошибки идут подряд, дело, скорее всего, в сайте.
-pub async fn fetch_all(store: &Store, client: &CbdClient, lang: &str, prefix: &str) -> Result<()> {
+pub async fn fetch_all(
+    store: &Store,
+    client: &CbdClient,
+    lang: &str,
+    prefix: &str,
+    min_editions: u32,
+) -> Result<()> {
     const MAX_FAILURES_IN_ROW: usize = 5;
     let (acts, _) = store.catalog_size().await?;
     if acts == 0 {
         bail!("каталог пуст, сначала: kg-law-sync catalog");
     }
-    let mut codes = store.acts_to_fetch(lang).await?;
+    let mut codes = store.acts_to_fetch(lang, min_editions).await?;
     codes.retain(|code| code.starts_with(prefix));
     let mut failed: Vec<&str> = Vec::new();
     let mut in_row = 0;

@@ -53,12 +53,21 @@ enum Command {
         /// Вместе с --all: только акты, код которых начинается так. 3- — кодексы, 4- — законы
         #[arg(long, requires = "all", default_value = "")]
         prefix: String,
+        /// Вместе с --all: только акты, у которых в каталоге не меньше стольких редакций
+        #[arg(long, requires = "all", default_value_t = 1)]
+        min_editions: u32,
         /// Язык: ru или kg
         #[arg(long, default_value = "ru", value_parser = ["ru", "kg"])]
         lang: String,
         /// Пауза перед каждым запросом, секунд
         #[arg(long, default_value_t = 10)]
         pause: u64,
+        /// Подбирать паузу: сокращать её, пока сайт отвечает без ошибок (журнал data/pace.log)
+        #[arg(long)]
+        adaptive: bool,
+        /// Вместе с --adaptive: короче не делать, секунд
+        #[arg(long, requires = "adaptive", default_value_t = 1.0)]
+        min_pause: f64,
         /// Скачать заново и уже имеющиеся редакции, чтобы найти правки задним числом
         #[arg(long)]
         refresh: bool,
@@ -107,14 +116,24 @@ async fn main() -> Result<()> {
             code,
             all,
             prefix,
+            min_editions,
             lang,
             pause,
+            adaptive,
+            min_pause,
             refresh,
             list,
         } => {
-            let client = CbdClient::new(Duration::from_secs(pause))?;
+            let pause = Duration::from_secs(pause);
+            let client = if adaptive {
+                let log = cli.data.join("pace.log");
+                CbdClient::adaptive(pause, Duration::from_secs_f64(min_pause), log)?
+            } else {
+                CbdClient::new(pause)?
+            };
             let Some(code) = code.filter(|_| !all) else {
-                return commands::fetch::fetch_all(&store, &client, &lang, &prefix).await;
+                return commands::fetch::fetch_all(&store, &client, &lang, &prefix, min_editions)
+                    .await;
             };
             if list {
                 commands::fetch::list_editions(&store, &client, &code, &lang).await

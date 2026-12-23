@@ -99,6 +99,15 @@ impl CbdClient {
         })
     }
 
+    /// Подбор паузы, см. `SlowClient::adaptive`.
+    pub fn adaptive(pause: Duration, min: Duration, log: std::path::PathBuf) -> Result<Self> {
+        let base_url = std::env::var("CBD_BASE_URL").unwrap_or_else(|_| BASE_URL.to_string());
+        Ok(Self {
+            http: SlowClient::adaptive(pause, min, log)?,
+            base_url,
+        })
+    }
+
     /// Карточка акта: разобранная и сырой JSON.
     pub async fn get_document(&self, code: &str, lang: &str) -> Result<(Document, String)> {
         let url = format!("{}/GetDocument", self.base_url);
