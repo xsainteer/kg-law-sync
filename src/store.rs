@@ -191,8 +191,12 @@ impl Store {
     }
 
     /// Коды актов, у которых ещё могут появиться редакции.
+    /// Действующие кодексы и Конституции. Законов тысячи, их новые редакции ищутся по карте
+    /// сайта, а не по карточкам.
     pub async fn acts_in_use(&self) -> Result<Vec<String>> {
-        let query = "SELECT code FROM acts WHERE status IS NOT 'Утратил силу' ORDER BY code";
+        let query =
+            "SELECT code FROM acts WHERE status IS NOT 'Утратил силу' AND code NOT LIKE '4-%'
+                     ORDER BY code";
         Ok(sqlx::query_scalar(query).fetch_all(&self.pool).await?)
     }
 
@@ -205,6 +209,11 @@ impl Store {
             .into_iter()
             .map(|(code, name)| (code, name.unwrap_or_default()))
             .collect())
+    }
+
+    pub async fn has_laws(&self) -> Result<bool> {
+        let query = "SELECT EXISTS (SELECT 1 FROM acts WHERE code LIKE '4-%')";
+        Ok(sqlx::query_scalar(query).fetch_one(&self.pool).await?)
     }
 
     pub async fn has_act(&self, code: &str) -> Result<bool> {

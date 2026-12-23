@@ -1,12 +1,12 @@
-//! Ежедневное обновление: новые редакции действующих кодексов -> история -> проверка, можно ли
-//! её публиковать. Отправляет историю не программа, а `.github/workflows/update.yml`.
+//! Ежедневное обновление: новые редакции действующих кодексов и законов -> история -> проверка,
+//! можно ли её публиковать. Отправляет историю не программа, а `.github/workflows/update.yml`.
 
 use std::path::Path;
 
 use anyhow::{Result, bail};
 
 use super::build::build;
-use super::fetch::fetch;
+use super::fetch::{catalog, fetch, fetch_all};
 use super::initiators::fetch_initiators;
 use crate::api::CbdClient;
 use crate::guard;
@@ -42,6 +42,12 @@ pub async fn update(
         }
     }
     fetch_new_codes(store, cbd).await?;
+    // Новые редакции законов — в последних файлах карты сайта: она идёт по порядку id редакций.
+    // Пока законов в базе нет, их первое скачивание (дни) делается вручную: `fetch --all`.
+    if store.has_laws().await? {
+        catalog(store, cbd).await?;
+        fetch_all(store, cbd, LANG, "4-", 2).await?;
+    }
     // Без имён история верна, поэтому сбой kenesh.kg новые законы не задерживает.
     if let Err(err) = fetch_initiators(store, kenesh).await {
         println!("! инициаторы не обновлены: {err:#}");
