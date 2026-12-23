@@ -82,14 +82,6 @@ pub fn law_message(
             russian_date(act.text_as_of.unwrap_or(law.date))
         ));
     }
-    let soviet_base = base_act.is_some_and(|act| act.is_soviet());
-    if law.kind == crate::law::Kind::Law
-        && exceptions::referendum(law).is_none()
-        && !soviet_base
-        && let Some(former) = exceptions::former_parliament(law.date)
-    {
-        paragraphs.push(former.explanation.to_string());
-    }
     let restoration = exceptions::restoration(law);
     if let Some(restoration) = restoration {
         paragraphs.push(restoration.explanation.to_string());

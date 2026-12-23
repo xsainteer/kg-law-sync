@@ -38,18 +38,11 @@ pub struct FormerName {
     pub name: &'static str,
     /// С этого дня название другое.
     pub until: NaiveDate,
-    /// Абзац в сообщении коммита.
-    pub explanation: &'static str,
 }
 
 pub const FORMER_PARLIAMENT: FormerName = FormerName {
     name: "Верховный Совет Республики Кыргызстан",
     until: NaiveDate::from_ymd_opt(1993, 5, 5).unwrap(),
-    explanation: "Автор — Верховный Совет Республики Кыргызстан: так назывался парламент \
-                  до Конституции 5 мая 1993 года \
-                  (https://cbd.minjust.gov.kg/1-1/edition/989117/ru), так он назван и \
-                  в законах того времени. В карточке закона на сайте указано нынешнее \
-                  название, Жогорку Кенеш.",
 };
 
 /// Прежнее название парламента, если закон принят до переименования.
