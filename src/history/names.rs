@@ -1,6 +1,8 @@
 //! Имена: папки и теги латиницей, авторы коммитов.
 
-use super::exceptions::{self, current_title};
+use chrono::NaiveDate;
+
+use super::exceptions::{self, current_title, former_parliament};
 use super::{ActHistory, Person};
 use crate::law::{Kind, Law};
 
@@ -140,6 +142,11 @@ fn transliterate(c: char) -> Option<&'static str> {
 }
 
 pub const PARLIAMENT: &str = "Жогорку Кенеш Кыргызской Республики";
+
+/// Название парламента на день закона: до 5 мая 1993 года — прежнее, см. `exceptions.rs`.
+fn parliament(date: NaiveDate) -> &'static str {
+    former_parliament(date).map_or(PARLIAMENT, |former| former.name)
+}
 pub const REFERENDUM: &str = "Референдум (всенародное голосование)";
 
 /// Кто принял кодекс. Сайту здесь верить нельзя: у кодекса о выборах указано «Правительство»,
@@ -148,7 +155,10 @@ pub fn adopting_body(act: &ActHistory) -> Person {
     body(if act.is_soviet() {
         "Верховный Совет Киргизской ССР"
     } else {
-        exceptions::adopted_by(&act.code).unwrap_or(act.kind.adopted_by)
+        exceptions::adopted_by(&act.code).unwrap_or(match act.kind.adopted_by {
+            PARLIAMENT => parliament(act.adopted),
+            body => body,
+        })
     })
 }
 
@@ -156,7 +166,7 @@ pub fn adopting_body(act: &ActHistory) -> Person {
 pub fn amending_bodies(law: Law) -> (Person, Person) {
     match law.kind {
         Kind::Law if exceptions::referendum(law).is_some() => (body(REFERENDUM), president()),
-        Kind::Law => (body(PARLIAMENT), president()),
+        Kind::Law => (body(parliament(law.date)), president()),
         Kind::Decree => {
             let government = body("Временное Правительство Кыргызской Республики");
             (government.clone(), government)
