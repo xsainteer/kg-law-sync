@@ -62,6 +62,19 @@ pub struct Edition {
     pub edition_code: u32,
     /// Дата, иногда с номером закона: "23.01.2025" или "14.11.2025 № 257".
     pub name_rus: String,
+    /// То же на кыргызском. Бывает, что русское название пустое, а это — нет (4-937).
+    #[serde(default)]
+    pub name_kyr: Option<String>,
+}
+
+impl Edition {
+    /// Название редакции: русское, а если его нет — кыргызское.
+    pub fn name(&self) -> &str {
+        match self.name_rus.trim() {
+            "" => self.name_kyr.as_deref().unwrap_or("").trim(),
+            name => name,
+        }
+    }
 }
 
 /// Ответ `GetEdition?editionId=...&lang=...`.

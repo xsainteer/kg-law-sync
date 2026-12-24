@@ -108,7 +108,7 @@ impl Store {
             .bind(i64::try_from(e.id)?)
             .bind(code)
             .bind(e.edition_code)
-            .bind(e.name_rus.trim())
+            .bind(e.name())
             .bind(date.to_string())
             .execute(&mut *tx)
             .await
@@ -371,7 +371,7 @@ impl Store {
 fn edition_date(e: &Edition) -> Result<NaiveDate> {
     // Вокруг чисел бывает что угодно: "05/01/2006", "02,08,2018", "02 .12.2024", "17.02.2003/".
     let numbers: Vec<&str> = e
-        .name_rus
+        .name()
         .split(|c: char| !c.is_ascii_digit())
         .filter(|n| !n.is_empty())
         .take(3)
@@ -386,7 +386,7 @@ fn edition_date(e: &Edition) -> Result<NaiveDate> {
     };
     date.ok()
         .or_else(glued)
-        .with_context(|| format!("редакция {}: нет даты в названии {:?}", e.id, e.name_rus))
+        .with_context(|| format!("редакция {}: нет даты в названии {:?}", e.id, e.name()))
 }
 
 fn sha256_hex(text: &str) -> String {
@@ -478,11 +478,13 @@ mod tests {
             id: 1,
             edition_code: 10,
             name_rus: name.into(),
+            name_kyr: Some("01.02.2003".into()),
         };
         for (name, want) in [
             ("06.11.2026", "2026-11-06"),
             ("14.11.2025 № 257", "2025-11-14"),
             ("04.081998", "1998-08-04"),
+            ("", "2003-02-01"),
         ] {
             assert_eq!(edition_date(&edition(name)).unwrap().to_string(), want);
         }
