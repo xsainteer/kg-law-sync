@@ -12,6 +12,7 @@ mod initiators;
 mod kenesh;
 mod law;
 mod parallel;
+mod site;
 mod store;
 
 use std::path::PathBuf;
@@ -93,6 +94,12 @@ enum Command {
         /// Коды актов; без них — все скачанные
         codes: Vec<String>,
     },
+    /// Собрать сайт для GitHub Pages из репозитория законов (`<data>/laws`)
+    Site {
+        /// Папка сайта; прежнее содержимое удаляется
+        #[arg(long, default_value = "data/site")]
+        out: PathBuf,
+    },
     /// Скачать новое, собрать историю и проверить, можно ли заменить ею опубликованную
     Update {
         /// Пауза перед каждым запросом, секунд
@@ -157,6 +164,7 @@ async fn main() -> Result<()> {
             commands::build::build(&store, &codes, &cli.data.join("laws")).await?;
             Ok(())
         }
+        Command::Site { out } => site::generate(&cli.data.join("laws"), &out),
         Command::Update { pause, force } => {
             let pause = Duration::from_secs(pause);
             commands::update::update(

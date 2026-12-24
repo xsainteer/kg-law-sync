@@ -50,7 +50,8 @@ jobs:
           mkdir data
           git clone -q --depth 1 "https://${TOKEN:+x-access-token:$TOKEN@}$DATA" saved
           zstd -q -d --long=30 saved/kg-law-sync.db.zst -o data/kg-law-sync.db
-          git clone -q "https://$LAWS" data/laws
+          # Без ветки сайта gh-pages: она большая, а сборке не нужна.
+          git clone -q --single-branch --branch main "https://$LAWS" data/laws
 
       - name: Скачать новое и собрать историю
         id: update
@@ -92,6 +93,23 @@ jobs:
           url="https://x-access-token:$TOKEN@$LAWS"
           git push -q --force-with-lease="main:$OLD" "$url" main
           git push -q --force "$url" 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
+
+      # Сайт для GitHub Pages: ветка gh-pages репозитория законов, один коммит. Неизменённые
+      # страницы на GitHub уже есть, поэтому отправляется только новое.
+      - name: Опубликовать сайт
+        if: steps.update.outputs.changed || github.event_name == 'workflow_dispatch'
+        env:
+          TOKEN: ${{ secrets.LAWS_TOKEN }}
+        run: |
+          target/release/kg-law-sync site --out site
+          cd site
+          git init -q -b gh-pages
+          git add -A
+          git -c user.name=kg-law-sync -c user.email=kg-law-sync@laws.invalid \
+            commit -q -m "Site of $(TZ=Asia/Bishkek date +%F)"
+          url="https://x-access-token:$TOKEN@$LAWS"
+          git fetch -q --depth 1 "$url" gh-pages || true
+          git push -q --force "$url" gh-pages
 
       # В публичном репозитории без новых коммитов расписание выключается через 60 дней.
       - name: Оставить расписание включённым
