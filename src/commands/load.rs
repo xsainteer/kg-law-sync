@@ -91,9 +91,14 @@ async fn load_history(store: &Store, act: StoredAct) -> Result<ActHistory> {
     let references = document.document_references.into_iter();
     let mut history = ActHistory {
         kind: kind::of(&code),
-        // У кодексов Киргизской ССР номера нет, у законов 1991–1994 годов — «681-XII».
+        // У кодексов Киргизской ССР номера нет, у законов 1991–1994 годов — «681-XII»,
+        // бывает и «№ 274-XII».
         number: act.number.as_deref().map_or(Ok(0), |n| {
-            let digits: String = n.trim().chars().take_while(char::is_ascii_digit).collect();
+            let digits: String = n
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(char::is_ascii_digit)
+                .collect();
             let n = digits.parse();
             n.with_context(|| format!("{code}: непонятный номер акта {:?}", act.number))
         })?,
