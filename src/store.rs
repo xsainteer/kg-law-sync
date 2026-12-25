@@ -367,11 +367,23 @@ impl Store {
     }
 }
 
-/// Дата из названия редакции: "14.11.2025 № 257" -> 2025-11-14.
+/// Дата из названия редакции: "14.11.2025 № 257" -> 2025-11-14. В русском названии бывают
+/// опечатки ("189.01.2022", "03.30.2023"), тогда дата берётся из кыргызского.
 fn edition_date(e: &Edition) -> Result<NaiveDate> {
+    let kyrgyz = e.name_kyr.as_deref().unwrap_or("");
+    date_in(&e.name_rus)
+        .or_else(|| date_in(kyrgyz))
+        .with_context(|| {
+            format!(
+                "редакция {}: нет даты в названии {:?} / {kyrgyz:?}",
+                e.id, e.name_rus
+            )
+        })
+}
+
+fn date_in(name: &str) -> Option<NaiveDate> {
     // Вокруг чисел бывает что угодно: "05/01/2006", "02,08,2018", "02 .12.2024", "17.02.2003/".
-    let numbers: Vec<&str> = e
-        .name()
+    let numbers: Vec<&str> = name
         .split(|c: char| !c.is_ascii_digit())
         .filter(|n| !n.is_empty())
         .take(3)
@@ -384,9 +396,20 @@ fn edition_date(e: &Edition) -> Result<NaiveDate> {
         }
         _ => None,
     };
-    date.ok()
-        .or_else(glued)
-        .with_context(|| format!("редакция {}: нет даты в названии {:?}", e.id, e.name()))
+    date.ok().or_else(glued).or_else(|| typo(&numbers))
+}
+
+/// Опечатки в датах редакций, в обоих названиях сразу: "189.01.2022", "18.01.20221",
+/// "03.30.2023". Если угадан не тот день, сборка возьмёт закон по новой пометке и предупредит
+/// «дата редакции неверна».
+fn typo(numbers: &[&str]) -> Option<NaiveDate> {
+    let [day, month, year] = numbers else {
+        return None;
+    };
+    let cut = |n: &str, len: usize| n.get(..len.min(n.len()))?.parse::<u32>().ok();
+    let (day, month, year) = (cut(day, 2)?, cut(month, 2)?, cut(year, 4)?);
+    NaiveDate::from_ymd_opt(i32::try_from(year).ok()?, month, day)
+        .or_else(|| NaiveDate::from_ymd_opt(i32::try_from(year).ok()?, day, month))
 }
 
 fn sha256_hex(text: &str) -> String {
@@ -485,10 +508,15 @@ mod tests {
             ("14.11.2025 № 257", "2025-11-14"),
             ("04.081998", "1998-08-04"),
             ("", "2003-02-01"),
+            ("189.01.2022", "2022-01-18"),
+            ("18.01.20221", "2022-01-18"),
+            ("03.30.2023", "2023-03-30"),
         ] {
             assert_eq!(edition_date(&edition(name)).unwrap().to_string(), want);
         }
-        assert!(edition_date(&edition("без даты")).is_err());
+        let mut undated = edition("31.31.2023");
+        undated.name_kyr = None;
+        assert!(edition_date(&undated).is_err());
     }
 
     #[test]
