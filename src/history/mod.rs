@@ -204,7 +204,7 @@ impl Plan {
         !step.is_base()
             && step.edition + 1 == act.editions.len()
             && self.successors[step.act].is_none()
-            && repealed_by(act).is_some_and(|law| law.date == act.editions[step.edition].date)
+            && repealed_by(act).is_some()
     }
 }
 

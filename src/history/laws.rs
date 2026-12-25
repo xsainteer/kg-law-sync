@@ -112,6 +112,15 @@ pub fn edition_laws(act: &ActHistory, warnings: &mut Vec<String>) -> Result<Vec<
                         "{where_}: дата редакции неверна, по новой пометке это {law}"
                     ));
                     law
+                } else if let Some(law) = repealed_by(act)
+                    .filter(|law| i + 1 == act.editions.len() && !laws.contains(law))
+                {
+                    // Редакцию с баннером «УТРАТИЛ СИЛУ в соответствии с Законом ...» Минюст
+                    // датирует днём, когда внёс её, а не днём закона.
+                    warnings.push(format!(
+                        "{where_}: дата редакции неверна, по баннеру это {law}"
+                    ));
+                    law
                 } else {
                     problems.push(format!(
                         "{where_}: в пометках нет изменяющего закона за эту дату"
