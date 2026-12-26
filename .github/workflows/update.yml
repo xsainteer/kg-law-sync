@@ -27,7 +27,9 @@ env:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # Обычно 20 минут. Но новые законы в истории — это новые карточки законопроектов kenesh.kg,
+    # по 11 с каждая: после добавления 900 законов их 673, около двух часов. 360 — предел GitHub.
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
         with:
