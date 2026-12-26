@@ -29,6 +29,9 @@ pub enum Kind {
     Decree,
     /// Решение Конституционного суда: в пометках у него есть только дата.
     Court,
+    /// Указ Президента, имеющий силу закона: «от 23 октября 2007 года УП № 467». Осенью 2007
+    /// года парламент был распущен, и законы меняли указами.
+    PresidentDecree,
 }
 
 /// Порядок — по дате, в один день — по номеру.
@@ -66,6 +69,7 @@ impl Law {
             Kind::Law => "Закон КР",
             Kind::Decree => "Декрет Временного Правительства КР",
             Kind::Court => "Решение Конституционного суда КР",
+            Kind::PresidentDecree => "Указ Президента КР, имеющий силу закона,",
         };
         format!("{kind} {self}")
     }
@@ -104,7 +108,7 @@ pub fn find_laws(text: &str) -> Vec<Law> {
     // Пишут по-разному: «года № 87», «года N 87», «№4», иногда без слова «года».
     static LAW: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r"{DATE}[\s-]*(?:года|г\.)?\s*(?:ВП)?\s*(?:№|N)\s*(\d+)"
+            r"{DATE}[\s-]*(?:года|г\.)?\s*(ВП|УП)?\s*(?:№|N)\s*(\d+)"
         ))
         .unwrap()
     });
@@ -115,9 +119,13 @@ pub fn find_laws(text: &str) -> Vec<Law> {
     // «Решения Конституционного суда КР от 11 июля 1997 года, 4 декабря 2000 года»
     static COURT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(&format!(r"{DATE}\s*года?\s*([,).;]|$)")).unwrap());
-    let russian = LAW
-        .captures_iter(text)
-        .filter_map(|caps| Some(Law::new(date(&caps)?, caps[4].parse().ok()?)));
+    let russian = LAW.captures_iter(text).filter_map(|caps| {
+        let mut law = Law::new(date(&caps)?, caps[5].parse().ok()?);
+        if caps.get(4).is_some_and(|m| m.as_str() == "УП") {
+            law.kind = Kind::PresidentDecree;
+        }
+        Some(law)
+    });
     let court_from = text.find("Конституционного суда").unwrap_or(text.len());
     let court = COURT
         .captures_iter(&text[court_from..])
@@ -183,6 +191,10 @@ mod tests {
                 "Закон КР от 1 марта 2010 года № 1",
                 "Декрет Временного Правительства КР от 21 апреля 2010 года № 17"
             ]
+        );
+        assert_eq!(
+            find_laws("(В редакции Указа Президента КР, имеющего силу закона, от 23 октября 2007 года УП № 467 )")[0].title(),
+            "Указ Президента КР, имеющий силу закона, от 23 октября 2007 года № 467"
         );
         assert_eq!(
             titles(

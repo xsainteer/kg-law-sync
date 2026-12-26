@@ -175,6 +175,7 @@ pub fn amending_bodies(law: Law) -> (Person, Person) {
             let court = body("Конституционный суд Кыргызской Республики");
             (court.clone(), court)
         }
+        Kind::PresidentDecree => (president(), president()),
     }
 }
 
